@@ -4,7 +4,7 @@ MoneyLock is an escrow-style transaction-protection workflow for online buyers a
 
 > **MVP notice.** All payments are simulated. MoneyLock does not collect, hold, release or refund real money, does not collect card or bank details, and is not a licensed escrow service.
 
-**Status:** Phase 0 (foundation). See [`.kiro/specs/moneylock-mvp/`](.kiro/specs/moneylock-mvp/) for requirements, design and the phased task plan.
+**Status:** Phases 0 to 7 are implemented (auth, transactions, simulated payment, dispatch, delivery code, inspection, disputes, admin review). Phase 8 (release polish) is partly done; see "Not verified" below. See [`.kiro/specs/moneylock-mvp/`](.kiro/specs/moneylock-mvp/) for requirements, design and the phased task plan.
 
 ## Stack
 
@@ -22,7 +22,7 @@ MoneyLock is an escrow-style transaction-protection workflow for online buyers a
 apps/web          React app (@moneylock/web)
 apps/api          Express API (@moneylock/api)
 packages/shared   Shared Zod schemas, constants and types (@moneylock/shared)
-supabase/         Supabase CLI config and SQL migrations (from Phase 1)
+supabase/         Supabase CLI config and SQL migrations 
 api/index.ts      Vercel function entry for the API
 scripts/          Repository checks (secret scanner)
 ```
@@ -34,19 +34,72 @@ scripts/          Repository checks (secret scanner)
 - A Supabase project for development
 - Optional: Docker and the [Supabase CLI](https://supabase.com/docs/guides/local-development) to run Supabase locally (used by CI from Phase 1)
 
-## Setup
+## Quick start (local)
+
+Follow these steps in order. Steps 2 to 5 need a Supabase project (free tier is fine).
+
+1. **Install dependencies**
+
+   ```bash
+   npm install
+   ```
+
+2. **Create a Supabase project** at [supabase.com](https://supabase.com) (New project, any region, save the database password).
+3. **Disable email confirmation.** Dashboard, Authentication, Sign In / Providers, Email: keep Email enabled and turn **Confirm email** off. Otherwise sign-up returns no session and you cannot sign in without a real inbox.
+4. **Apply the migrations.** All 10 files in `supabase/migrations` must be applied in filename order. This includes `20260101000007_phase5_evidence_bucket.sql`, which creates the private `evidence` storage bucket, so you do not need to create it by hand.
+   - With the CLI: `npx supabase login`, `npx supabase link --project-ref <ref>`, then `npx supabase db push`.
+   - Without the CLI: open Dashboard, SQL Editor, and run each file's contents in order (`...01` to `...10`).
+5. **Copy the keys.** Dashboard, Project Settings, API Keys (or API):
+   - Project URL goes in `SUPABASE_URL` (API) and `VITE_SUPABASE_URL` (web).
+   - Publishable key (`sb_publishable_...`, or legacy `anon`) goes in `VITE_SUPABASE_ANON_KEY` (web).
+   - Secret key (`sb_secret_...`, or legacy `service_role`) goes in `SUPABASE_SERVICE_ROLE_KEY` (API only).
+6. **Create the env files and fill them in.**
+
+   ```bash
+   cp apps/api/.env.example apps/api/.env
+   cp apps/web/.env.example apps/web/.env.local
+   ```
+
+7. **Generate the delivery-code encryption key** and paste it as `OTP_ENCRYPTION_KEY` in `apps/api/.env`:
+
+   ```bash
+   openssl rand -base64 32
+   # or, without openssl:
+   node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+   ```
+
+8. **Run the app**
+
+   ```bash
+   npm run dev        # API on :4000, web on :5173 (Vite proxies /api to the API)
+   ```
+
+   Open http://localhost:5173. Health check: http://localhost:5173/api/v1/health.
+
+9. **Make yourself an admin** (needed for `/admin/disputes`). Sign up in the app first, then run `supabase/admin-grant.sql` in the Dashboard SQL Editor after replacing the placeholder email. It only works as the database owner; the app and API cannot grant admin.
+
+### Optional demo users (local Supabase only)
+
+`npm run seed:dev` (`scripts/dev-seed.mjs`) creates `demo.buyer@example.com` and `demo.seller@example.com` with random passwords printed once. It requires a local Supabase (`npx supabase start`, Docker needed):
 
 ```bash
-npm install
-
-cp apps/api/.env.example apps/api/.env
-cp apps/web/.env.example apps/web/.env.local
-# Fill in the values (see "Environment variables").
-
-npm run dev        # API on :4000 and web on :5173 (Vite proxies /api to the API)
+SUPABASE_URL=http://127.0.0.1:54321 SUPABASE_SERVICE_ROLE_KEY=<secret key from supabase status> npm run seed:dev
 ```
 
-Open http://localhost:5173. The API health check is at http://localhost:5173/api/v1/health.
+It refuses non-local URLs unless `ALLOW_REMOTE_SEED=true`. On a hosted project it is simpler to sign up through the UI.
+
+### Trying the full flow with several accounts
+
+Use separate browser profiles (or one normal and one private window per account), because the session is stored per browser profile.
+
+1. **Seller** signs up and creates a transaction and shares the invite link.
+2. **Buyer** signs up, opens the link, and accepts. The buyer then makes the simulated payment ("funds locked").
+3. **Seller** dispatches the item. The app produces a **courier link**.
+4. **Courier** opens the courier link (no account needed) and enters the delivery code the buyer reads out at the door.
+5. **Buyer** inspects the item and either accepts it (simulated release) or raises a dispute with evidence.
+6. **Admin** (account granted in step 9) opens `/admin/disputes`, reviews the case file, adds notes and records an outcome.
+
+Everything runs against simulated money only.
 
 ## Environment variables
 
@@ -72,22 +125,26 @@ The API validates these at startup and exits with the names of any missing or in
 
 | Variable | Required | Description |
 |---|---|---|
-| `VITE_SUPABASE_URL` | yes (from Phase 1) | Project URL |
-| `VITE_SUPABASE_ANON_KEY` | yes (from Phase 1) | Publishable key (`sb_publishable_…`) or legacy `anon` key |
+| `VITE_SUPABASE_URL` | yes | Project URL |
+| `VITE_SUPABASE_ANON_KEY` | yes | Publishable key (`sb_publishable_…`) or legacy `anon` key |
 | `VITE_API_BASE_URL` | no | Default `/api/v1` |
 
 The web app refuses to initialise Supabase if given a secret/service-role key. If that ever happens, treat the key as exposed and rotate it in Supabase.
 
 ## Supabase configuration
 
-1. Create a project at supabase.com.
-2. **Authentication → Sign In / Providers → Email:** keep email sign-in enabled and turn **Confirm email** off for MVP development.
-3. **Authentication → URL Configuration:** set Site URL to `http://localhost:5173` for development.
-4. Copy the project URL, publishable key and secret key into the env files above.
+`supabase/config.jsonc` mirrors the dashboard settings for local Supabase (`supabase start`). Migrations are in `supabase/migrations` (schema and RLS, workflow functions, delivery code, inspection and acceptance, the private evidence bucket, disputes, admin dispute management). API workflow tests run the SQL for real in an in-process Postgres (pglite), so `npm test` needs no Docker or Supabase credentials.
 
-`supabase/config.jsonc` mirrors these settings for local Supabase (`supabase start`). Migrations are in `supabase/migrations` (schema and RLS, then the workflow functions for create/accept/cancel/payment/dispatch, delivery code, inspection and final acceptance, disputes and admin dispute management). The admin-grant procedure is in `supabase/admin-grant.sql`; admins review disputes at `/admin/disputes`. API workflow tests run the SQL for real in an in-process Postgres (pglite), so no Docker or Supabase credentials are needed to run `npm test`.
+Authentication, URL Configuration: set Site URL to `http://localhost:5173` for development and add your production URL to the redirect allowlist when deploying.
 
-**Before a public pilot:** turn on Confirm email, configure custom SMTP, set `REQUIRE_EMAIL_VERIFIED=true`, and add the production URL to the redirect allowlist.
+## Pre-pilot checklist
+
+Before real users touch it:
+
+- Turn on **Confirm email**, configure custom SMTP, and set `REQUIRE_EMAIL_VERIFIED=true`.
+- Schedule `select public.fn_purge_idempotency_keys();` daily (Supabase `pg_cron`).
+- Decide on an evidence cleanup job for storage objects of closed transactions, and on EXIF stripping and malware scanning for uploads. None of these exist yet.
+- The rate limiter is in memory per process, so on Vercel the limits apply per function instance. Use a shared store (for example Redis) if you need strict limits.
 
 ## Scripts
 
@@ -103,11 +160,49 @@ The web app refuses to initialise Supabase if given a secret/service-role key. I
 
 ## Deployment (Vercel)
 
-`vercel.json` builds all workspaces, serves `apps/web/dist`, and routes `/api/*` to the Express app via `api/index.ts`. Set the API variables in the Vercel project settings (with `NODE_ENV=production` and `TRUST_PROXY_HOPS=1`) and the `VITE_*` variables for the build. A full deployment is verified in the release phase.
+`vercel.json` runs `npm ci` and `npm run build`, serves `apps/web/dist`, routes `/api/*` to the Express app through `api/index.ts`, rewrites other paths to `index.html`, and sets basic security headers.
+
+1. Apply the migrations to the hosted Supabase project (Quick start, step 4).
+2. Import the repository in Vercel. Keep the root directory at the repo root; the settings come from `vercel.json`.
+3. Add environment variables (Production, and Preview if wanted):
+
+   | Variable | Value |
+   |---|---|
+   | `SUPABASE_URL` | Project URL |
+   | `SUPABASE_SERVICE_ROLE_KEY` | Secret key (server only) |
+   | `OTP_ENCRYPTION_KEY` | Generated as above. Use a different key from local |
+   | `NODE_ENV` | `production` |
+   | `TRUST_PROXY_HOPS` | `1` |
+   | `REQUIRE_EMAIL_VERIFIED` | `true` once Confirm email is on |
+   | `VITE_SUPABASE_URL` | Project URL (build time) |
+   | `VITE_SUPABASE_ANON_KEY` | Publishable key (build time) |
+   | `VITE_API_BASE_URL` | `/api/v1` |
+
+   Leave `CORS_ORIGINS` empty: the web app and API share an origin.
+4. Deploy. Then set the Supabase Site URL and redirect allowlist to the Vercel URL, and check `https://<your-app>/api/v1/health`.
+
+If the function fails at cold start, the logs list the names of missing or invalid variables (never values).
+
+## Not verified without a live Supabase project
+
+Automated tests cover the SQL (in pglite), API workflows (in-memory fake) and web components. These have not been exercised against a real project:
+
+- Applying the migrations through `supabase db push` or the SQL editor on a hosted project.
+- Supabase Auth behaviour: sign-up and sign-in with Confirm email off, JWT validation by the API, and the Site URL settings.
+- Storage: the private `evidence` bucket, signed upload and download URLs, and size and type limits against the real Storage service.
+- Real RLS enforcement through PostgREST with the publishable key.
+- The Vercel deployment itself (`vercel.json` routing, the `api/index.ts` function, cold start with production env).
+- `npm run seed:dev` (needs local Supabase and Docker).
+- The end-to-end browser flow. No Playwright smoke test exists, because browsers are not available in the build environment. Do the multi-account walkthrough above by hand.
+- The Phase 8 UI polish (landing page redesign, skeleton loaders, toasts, motion) and the 360/768/1280 px accessibility pass were not done.
+
+## Dependency audit
+
+`npm audit` reported 0 vulnerabilities when this README was last updated. Re-run it before each release.
 
 ## Security notes
 
 - The browser uses Supabase only for authentication. All data goes through the API, which checks identity and authorisation on every request.
-- Row Level Security is enabled on every table, deny by default (from Phase 1).
+- Row Level Security is enabled on every table, deny by default .
 - API errors use one JSON shape and never include stack traces or internal details.
 - Logs contain no request headers, no query strings, and mask share/courier tokens in URLs.
