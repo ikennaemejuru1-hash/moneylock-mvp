@@ -4,9 +4,12 @@ import {
   type DataRouter,
   type RouteObject,
 } from 'react-router';
+import { RequireAdmin } from '../auth/RequireAdmin';
 import { RequireAuth } from '../auth/RequireAuth';
 import { SiteLayout } from '../components/layout/SiteLayout';
 import { RouteErrorPage } from '../pages/RouteErrorPage';
+import { AdminDisputePage } from '../pages/AdminDisputePage';
+import { AdminDisputesPage } from '../pages/AdminDisputesPage';
 import { DisputePage } from '../pages/DisputePage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { CourierPage } from '../pages/CourierPage';
@@ -35,6 +38,13 @@ export const routes: RouteObject[] = [
           { path: 'app/transactions/new', element: <NewTransactionPage /> },
           { path: 'app/transactions/:id', element: <TransactionPage /> },
           { path: 'app/disputes/:id', element: <DisputePage /> },
+          {
+            element: <RequireAdmin />,
+            children: [
+              { path: 'admin/disputes', element: <AdminDisputesPage /> },
+              { path: 'admin/disputes/:id', element: <AdminDisputePage /> },
+            ],
+          },
         ],
       },
       { path: 't/:token', element: <SharePage /> },

@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AdminCaseFile,
+  AdminNote,
   DisputeCategory,
   DisputeOutcome,
   DisputeStatus,
@@ -12,6 +14,9 @@ import type {
   AuthUser,
   DataLayer,
   DisputeRecord,
+  ListAdminDisputesInput,
+  ListAdminDisputesResult,
+  ResolveDisputeInput,
   EvidenceAccess,
   EvidenceRecord,
   NewEvidenceInput,
@@ -787,6 +792,253 @@ export class FakeDataLayer implements DataLayer {
         actorPartyRole: role,
         createdAt: t.updatedAt,
       });
+      return this.disputeView(d, actorId);
+    });
+  }
+
+  /** Same rule as the SQL function assert_admin. */
+  private assertAdmin(actorId: string): void {
+    if (!this.isAdmin(actorId)) throw workflowError('FORBIDDEN');
+  }
+
+  private profileOf(userId: string | null): Profile | null {
+    for (const u of this.users.values()) if (u.user.id === userId) return u.profile;
+    return null;
+  }
+
+  private disputeAndTxn(disputeId: string): { d: StoredDispute; t: StoredTxn } {
+    const d = this.disputes.find((x) => x.id === disputeId);
+    const t = d ? this.txns.get(d.transactionId) : undefined;
+    if (!d || !t) throw workflowError('NOT_FOUND');
+    return { d, t };
+  }
+
+  private adminAudit(
+    t: StoredTxn,
+    d: StoredDispute,
+    actorId: string,
+    action: string,
+    visibility: 'PARTIES' | 'ADMIN',
+    from: TxnStatus | null = t.status,
+    to: TxnStatus | null = t.status,
+  ): void {
+    this.audit.push({
+      transactionId: t.id,
+      disputeId: d.id,
+      actorType: 'ADMIN',
+      actorId,
+      visibility,
+      action,
+      fromStatus: from,
+      toStatus: to,
+      actorPartyRole: null,
+      createdAt: this.now(),
+    });
+  }
+
+  adminListDisputes(
+    actorId: string,
+    input: ListAdminDisputesInput,
+  ): Promise<ListAdminDisputesResult> {
+    return this.run(() => {
+      this.assertAdmin(actorId);
+      const limit = Math.min(Math.max(input.limit, 1), 50);
+      const rows = this.disputes
+        .filter((d) => !input.status || d.status === input.status)
+        .filter((d) => !input.category || d.category === input.category)
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))
+        .filter((d) => {
+          const c = input.cursor;
+          if (!c) return true;
+          return d.createdAt > c.updatedAt || (d.createdAt === c.updatedAt && d.id > c.id);
+        });
+      return {
+        items: rows.slice(0, limit).map((d) => {
+          const t = this.txns.get(d.transactionId)!;
+          return {
+            id: d.id,
+            reference: d.reference,
+            transactionId: t.id,
+            transactionReference: t.reference,
+            title: t.title,
+            amountKobo: t.amountKobo,
+            category: d.category,
+            status: d.status,
+            raisedByRole: d.raisedByRole,
+            createdAt: d.createdAt,
+            updatedAt: d.updatedAt,
+          };
+        }),
+        hasMore: rows.length > limit,
+      };
+    });
+  }
+
+  adminGetCaseFile(disputeId: string, actorId: string): Promise<AdminCaseFile> {
+    return this.run(() => {
+      this.assertAdmin(actorId);
+      const { d, t } = this.disputeAndTxn(disputeId);
+      this.adminAudit(t, d, actorId, 'PARTY_INFO_VIEWED', 'ADMIN', null, null);
+      const view = this.view(t, actorId);
+      const person = (id: string | null) => {
+        const p = this.profileOf(id);
+        return p ? { name: p.fullName, email: p.email } : null;
+      };
+      return {
+        dispute: this.disputeView(d, actorId),
+        transaction: {
+          id: t.id,
+          reference: t.reference,
+          title: t.title,
+          description: t.description,
+          amountKobo: t.amountKobo,
+          status: t.status,
+          preDisputeStatus: t.preDisputeStatus,
+          deliveryMethod: t.deliveryMethod,
+          carrier: t.carrier,
+          trackingRef: t.trackingRef,
+          inspectionResult: t.inspectionResult,
+          payment: view.payment,
+          createdAt: t.createdAt,
+        },
+        buyer: person(t.buyerId),
+        seller: person(t.sellerId),
+        evidence: this.evidence
+          .filter((e) => e.transactionId === t.id && e.status === 'AVAILABLE')
+          .map((e) => this.evidenceRecord(t, e)),
+        adminNotes: this.notes
+          .filter((n) => n.disputeId === d.id && n.kind === 'ADMIN_INTERNAL')
+          .map((n) => ({
+            id: n.id,
+            authorName: this.profileOf(n.authorId)?.fullName ?? '',
+            body: n.body,
+            createdAt: n.createdAt,
+          })),
+        timeline: this.audit
+          .filter((a) => a.transactionId === t.id)
+          .map((a) => ({
+            action: a.action,
+            fromStatus: a.fromStatus,
+            toStatus: a.toStatus,
+            actorType: a.actorType ?? (a.visibility === 'ADMIN' ? 'ADMIN' : 'USER'),
+            actorPartyRole: a.actorPartyRole,
+            visibility: a.visibility,
+            createdAt: a.createdAt,
+          })),
+      };
+    });
+  }
+
+  adminUpdateDisputeStatus(
+    disputeId: string,
+    actorId: string,
+    status: DisputeStatus,
+  ): Promise<DisputeRecord> {
+    return this.run(() => {
+      this.assertAdmin(actorId);
+      const { d, t } = this.disputeAndTxn(disputeId);
+      if (this.partyOf(t, actorId) !== null) throw workflowError('FORBIDDEN');
+      if (status === 'RESOLVED') throw workflowError('VALIDATION_FAILED');
+      const allowed =
+        (d.status === 'OPEN' && status === 'UNDER_REVIEW') ||
+        (d.status === 'UNDER_REVIEW' && status === 'AWAITING_INFORMATION') ||
+        (d.status === 'AWAITING_INFORMATION' && status === 'UNDER_REVIEW');
+      if (!allowed) throw workflowError('INVALID_TRANSITION');
+      d.status = status;
+      d.updatedAt = this.now();
+      this.adminAudit(t, d, actorId, 'DISPUTE_STATUS_CHANGED', 'PARTIES');
+      return this.disputeView(d, actorId);
+    });
+  }
+
+  adminAddNote(disputeId: string, actorId: string, body: string): Promise<AdminNote> {
+    return this.run(() => {
+      this.assertAdmin(actorId);
+      const { d, t } = this.disputeAndTxn(disputeId);
+      if (this.partyOf(t, actorId) !== null) throw workflowError('FORBIDDEN');
+      if (body.length < 1 || body.length > 2000) throw workflowError('VALIDATION_FAILED');
+      if (d.status === 'RESOLVED') throw workflowError('INVALID_TRANSITION');
+      const note: StoredNote = {
+        id: randomUUID(),
+        disputeId: d.id,
+        authorId: actorId,
+        kind: 'ADMIN_INTERNAL',
+        body,
+        createdAt: this.now(),
+      };
+      this.notes.push(note);
+      this.adminAudit(t, d, actorId, 'ADMIN_NOTE_ADDED', 'ADMIN');
+      return {
+        id: note.id,
+        authorName: this.profileOf(actorId)?.fullName ?? '',
+        body,
+        createdAt: note.createdAt,
+      };
+    });
+  }
+
+  adminResolveDispute(
+    disputeId: string,
+    actorId: string,
+    input: ResolveDisputeInput,
+  ): Promise<DisputeRecord> {
+    return this.run(() => {
+      this.assertAdmin(actorId);
+      const { d, t } = this.disputeAndTxn(disputeId);
+      if (this.partyOf(t, actorId) !== null) throw workflowError('FORBIDDEN');
+      const summary = input.resolutionSummary;
+      if (
+        summary.length < 1 ||
+        summary.length > 2000 ||
+        (input.internalNote !== undefined && input.internalNote.length > 2000)
+      ) {
+        throw workflowError('VALIDATION_FAILED');
+      }
+      if (d.status === 'RESOLVED' || t.status !== 'DISPUTED' || !t.preDisputeStatus) {
+        throw workflowError('INVALID_TRANSITION');
+      }
+      const pay = (this.payments.get(t.id) ?? []).find((p) => p.status === 'SECURED');
+      if (!pay) throw workflowError('INVALID_TRANSITION');
+
+      const at = this.now();
+      let next: TxnStatus;
+      if (input.outcome === 'RELEASE_TO_SELLER') {
+        next = 'COMPLETED';
+        pay.status = 'RELEASED';
+        t.completedAt = at;
+      } else if (input.outcome === 'REFUND_TO_BUYER') {
+        next = 'REFUNDED';
+        pay.status = 'REFUNDED';
+      } else {
+        next = t.preDisputeStatus;
+      }
+      t.status = next;
+      t.preDisputeStatus = null;
+      t.updatedAt = at;
+      d.status = 'RESOLVED';
+      d.outcome = input.outcome;
+      d.resolutionSummary = summary;
+      d.resolvedBy = actorId;
+      d.resolvedAt = at;
+      d.updatedAt = at;
+
+      if (input.internalNote && input.internalNote.trim().length > 0) {
+        this.notes.push({
+          id: randomUUID(),
+          disputeId: d.id,
+          authorId: actorId,
+          kind: 'ADMIN_INTERNAL',
+          body: input.internalNote,
+          createdAt: this.now(),
+        });
+        this.adminAudit(t, d, actorId, 'ADMIN_NOTE_ADDED', 'ADMIN', 'DISPUTED', 'DISPUTED');
+      }
+      this.adminAudit(t, d, actorId, 'DISPUTE_RESOLVED', 'PARTIES', 'DISPUTED', next);
+      if (input.outcome === 'RELEASE_TO_SELLER') {
+        this.adminAudit(t, d, actorId, 'PAYMENT_RELEASED', 'PARTIES', 'DISPUTED', next);
+      } else if (input.outcome === 'REFUND_TO_BUYER') {
+        this.adminAudit(t, d, actorId, 'PAYMENT_REFUNDED', 'PARTIES', 'DISPUTED', next);
+      }
       return this.disputeView(d, actorId);
     });
   }

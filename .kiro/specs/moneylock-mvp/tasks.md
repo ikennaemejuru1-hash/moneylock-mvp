@@ -63,10 +63,10 @@ Requirement numbers refer to `requirements.md`.
 - [x] 6.5 Tests: allowed states per role; one active dispute; dispatch/OTP/final acceptance blocked while disputed; records not editable
 
 ## Phase 7: Admin dispute management (Req 14)
-- [ ] 7.1 SQL: `fn_update_dispute_status`, admin notes, `fn_resolve_dispute` (three outcomes), `fn_log_admin_access`
-- [ ] 7.2 API: admin queue, case file (party info, evidence, timeline), status update, notes, resolve
-- [ ] 7.3 Web: admin layout, queue with filters, case view with evidence viewer, resolution dialog
-- [ ] 7.4 Tests: non-admin 403; admin cannot resolve own transaction; each outcome's transaction and payment state; `RESUME_TRANSACTION` restores pre-dispute status; concurrent resolve → one success; admin views logged
+- [x] 7.1 SQL: `fn_update_dispute_status`, admin notes, `fn_resolve_dispute` (three outcomes), `fn_log_admin_access`
+- [x] 7.2 API: admin queue, case file (party info, evidence, timeline), status update, notes, resolve
+- [x] 7.3 Web: admin layout, queue with filters, case view with evidence viewer, resolution dialog
+- [x] 7.4 Tests: non-admin 403; admin cannot resolve own transaction; each outcome's transaction and payment state; `RESUME_TRANSACTION` restores pre-dispute status; concurrent resolve → one success; admin views logged
 
 ## Phase 8: Polish and release
 - [ ] 8.1 Landing page, empty states, skeletons, toasts, motion pass

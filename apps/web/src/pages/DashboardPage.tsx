@@ -69,9 +69,16 @@ export function DashboardPage() {
             <p className="mt-1 text-ink-500">Welcome, {me.data.fullName}.</p>
           )}
         </div>
-        <Link to="/app/transactions/new" className={buttonClasses('accent', 'md')}>
-          New transaction
-        </Link>
+        <div className="flex flex-wrap gap-2">
+          {me.data?.role === 'admin' ? (
+            <Link to="/admin/disputes" className={buttonClasses('secondary', 'md')}>
+              Review disputes
+            </Link>
+          ) : null}
+          <Link to="/app/transactions/new" className={buttonClasses('accent', 'md')}>
+            New transaction
+          </Link>
+        </div>
       </div>
 
       <div className="mt-8 flex flex-wrap items-center justify-between gap-3">

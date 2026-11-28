@@ -16,6 +16,7 @@ export interface FakeApiUser {
   id: string;
   name: string;
   token: string;
+  role?: 'admin';
 }
 
 interface Txn {
@@ -43,6 +44,9 @@ interface Txn {
     createdAt: string;
     statements: DisputeView['statements'];
     evidence: DisputeView['evidence'];
+    adminNotes: { id: string; authorName: string; body: string; createdAt: string }[];
+    outcome: DisputeView['outcome'];
+    resolutionSummary: string | null;
   } | null;
   preDisputeStatus: TxnStatus | null;
   completedAt: string | null;
@@ -141,7 +145,7 @@ export function installFakeApi(users: FakeApiUser[]) {
             reference: t.dispute.reference,
             status: t.dispute.status,
             category: t.dispute.category,
-            outcome: null,
+            outcome: t.dispute.outcome,
             raisedByRole: t.buyerId === t.dispute.raisedBy ? 'BUYER' : 'SELLER',
             createdAt: t.dispute.createdAt,
           }
@@ -162,13 +166,13 @@ export function installFakeApi(users: FakeApiUser[]) {
       currency: 'NGN',
       transactionStatus: t.status,
       raisedByRole: t.buyerId === d.raisedBy ? 'BUYER' : 'SELLER',
-      myRole: t.buyerId === userId ? 'BUYER' : 'SELLER',
+      myRole: t.buyerId === userId ? 'BUYER' : t.sellerId === userId ? 'SELLER' : null,
       category: d.category,
       description: d.description,
       status: d.status,
-      outcome: null,
-      resolutionSummary: null,
-      resolvedAt: null,
+      outcome: d.outcome,
+      resolutionSummary: d.resolutionSummary,
+      resolvedAt: d.status === 'RESOLVED' ? d.createdAt : null,
       createdAt: d.createdAt,
       updatedAt: d.createdAt,
       statements: d.statements,
@@ -271,7 +275,7 @@ export function installFakeApi(users: FakeApiUser[]) {
           id: u.id,
           fullName: u.name,
           email: `${u.id}@example.com`,
-          role: 'user',
+          role: u.role ?? 'user',
           emailVerified: true,
         }),
       );
@@ -316,6 +320,96 @@ export function installFakeApi(users: FakeApiUser[]) {
         .map((t) => detail(t, u.id));
       return Promise.resolve(json(200, { items, nextCursor: null }));
     }
+    if (path.startsWith('/admin/')) {
+      if (u.role !== 'admin') return Promise.resolve(error(403, 'FORBIDDEN', 'No access.'));
+      const all = [...txns.values()].filter((x) => x.dispute);
+      if (method === 'GET' && path === '/admin/disputes') {
+        const status = url.searchParams.get('status');
+        const category = url.searchParams.get('category');
+        const items = all
+          .filter((x) => !status || x.dispute!.status === status)
+          .filter((x) => !category || x.dispute!.category === category)
+          .map((x) => ({
+            id: x.dispute!.id,
+            reference: x.dispute!.reference,
+            transactionId: x.id,
+            transactionReference: `ML-${x.id.toUpperCase().padEnd(8, 'X').slice(0, 8)}`,
+            title: String(x.body.title),
+            amountKobo: Number(x.body.amountKobo),
+            category: x.dispute!.category,
+            status: x.dispute!.status,
+            raisedByRole: x.buyerId === x.dispute!.raisedBy ? 'BUYER' : 'SELLER',
+            createdAt: x.dispute!.createdAt,
+            updatedAt: x.dispute!.createdAt,
+          }));
+        return Promise.resolve(json(200, { items, nextCursor: null }));
+      }
+      const am = /^\/admin\/disputes\/([^/]+)(?:\/(status|notes|resolve))?$/.exec(path);
+      const t = all.find((x) => x.dispute!.id === am?.[1]);
+      if (!am || !t) return Promise.resolve(error(404, 'NOT_FOUND', 'Not found.'));
+      const d = t.dispute!;
+      if (!am[2]) {
+        return Promise.resolve(
+          json(200, {
+            dispute: disputeView(t, u.id),
+            transaction: {
+              id: t.id,
+              reference: `ML-${t.id.toUpperCase().padEnd(8, 'X').slice(0, 8)}`,
+              title: String(t.body.title),
+              description: String(t.body.description ?? ''),
+              amountKobo: Number(t.body.amountKobo),
+              status: t.status,
+              preDisputeStatus: t.preDisputeStatus,
+              deliveryMethod: t.body.deliveryMethod,
+              carrier: t.carrier,
+              trackingRef: t.trackingRef,
+              inspectionResult: t.inspection,
+              payment: detail(t, t.buyerId ?? u.id).payment,
+              createdAt: d.createdAt,
+            },
+            buyer: { name: nameOf(t.buyerId), email: 'bola@example.com' },
+            seller: { name: nameOf(t.sellerId), email: 'sam@example.com' },
+            evidence: [...t.evidence, ...d.evidence],
+            adminNotes: d.adminNotes,
+            timeline: t.timeline.map((e) => ({
+              ...e,
+              actorType: 'USER',
+              visibility: 'PARTIES',
+            })),
+          }),
+        );
+      }
+      if (am[2] === 'status') {
+        d.status = (body as { status: DisputeStatus }).status;
+        return Promise.resolve(json(200, disputeView(t, u.id)));
+      }
+      if (am[2] === 'notes') {
+        const note = {
+          id: crypto.randomUUID(),
+          authorName: u.name,
+          body: (body as { body: string }).body,
+          createdAt: now(),
+        };
+        d.adminNotes.push(note);
+        return Promise.resolve(json(201, note));
+      }
+      if (d.status === 'RESOLVED') {
+        return Promise.resolve(error(409, 'INVALID_TRANSITION', 'Already resolved.'));
+      }
+      const b = body as { outcome: NonNullable<DisputeView['outcome']>; resolutionSummary: string };
+      d.status = 'RESOLVED';
+      d.outcome = b.outcome;
+      d.resolutionSummary = b.resolutionSummary;
+      const from = t.status;
+      t.status =
+        b.outcome === 'RELEASE_TO_SELLER'
+          ? 'COMPLETED'
+          : b.outcome === 'REFUND_TO_BUYER'
+            ? 'REFUNDED'
+            : (t.preDisputeStatus ?? 'DELIVERED');
+      log(t, 'DISPUTE_RESOLVED', from, null);
+      return Promise.resolve(json(200, disputeView(t, u.id)));
+    }
     if (method === 'POST' && (m = /^\/transactions\/([^/]+)\/disputes$/.exec(path))) {
       const t = txns.get(m[1]!);
       if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
@@ -340,6 +434,9 @@ export function installFakeApi(users: FakeApiUser[]) {
         createdAt: now(),
         statements: [],
         evidence: [],
+        adminNotes: [],
+        outcome: null,
+        resolutionSummary: null,
       };
       log(t, 'DISPUTE_RAISED', from, role);
       return Promise.resolve(json(201, disputeView(t, u.id)));

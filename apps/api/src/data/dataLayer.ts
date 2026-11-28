@@ -1,4 +1,7 @@
 import type {
+  AdminCaseFile,
+  AdminDisputeItem,
+  AdminNote,
   DeliveryMethod,
   DisputeCategory,
   DisputeOutcome,
@@ -165,6 +168,25 @@ export interface DisputeRecord {
   evidence: EvidenceRecord[];
 }
 
+export interface ListAdminDisputesInput {
+  status: DisputeStatus | undefined;
+  category: DisputeCategory | undefined;
+  /** Keyset over (createdAt, id), oldest first. The cursor's `updatedAt` holds createdAt. */
+  cursor: { updatedAt: string; id: string } | undefined;
+  limit: number;
+}
+
+export interface ListAdminDisputesResult {
+  items: AdminDisputeItem[];
+  hasMore: boolean;
+}
+
+export interface ResolveDisputeInput {
+  outcome: DisputeOutcome;
+  resolutionSummary: string;
+  internalNote: string | undefined;
+}
+
 export interface TransactionRecord extends TransactionSummaryRecord {
   description: string;
   deliveryMethod: DeliveryMethod;
@@ -291,6 +313,29 @@ export interface DataLayer {
   getDispute(disputeId: string, actorId: string): Promise<DisputeRecord | null>;
   /** A party statement while the dispute is not resolved. */
   addDisputeStatement(disputeId: string, actorId: string, body: string): Promise<DisputeRecord>;
+
+  /**
+   * Admin dispute management. Every method checks the admin role in the database, refuses
+   * with FORBIDDEN otherwise, and refuses mutations on a transaction the admin is a party to.
+   */
+  adminListDisputes(
+    actorId: string,
+    input: ListAdminDisputesInput,
+  ): Promise<ListAdminDisputesResult>;
+  /** Includes party contact details. Opening it is recorded in the audit log (ADMIN visibility). */
+  adminGetCaseFile(disputeId: string, actorId: string): Promise<AdminCaseFile>;
+  adminUpdateDisputeStatus(
+    disputeId: string,
+    actorId: string,
+    status: DisputeStatus,
+  ): Promise<DisputeRecord>;
+  adminAddNote(disputeId: string, actorId: string, body: string): Promise<AdminNote>;
+  /** Applies the outcome to the transaction and the simulated payment atomically. */
+  adminResolveDispute(
+    disputeId: string,
+    actorId: string,
+    input: ResolveDisputeInput,
+  ): Promise<DisputeRecord>;
 
   /** Registers a pending upload row. Does not touch Storage. */
   registerEvidence(txnId: string, actorId: string, input: NewEvidenceInput): Promise<void>;
@@ -449,6 +494,15 @@ function mapDispute(d: Json): DisputeRecord {
       createdAt: n.created_at as string,
     })),
     evidence: ((d.evidence as Json[] | null) ?? []).map(mapEvidence),
+  };
+}
+
+function mapAdminNote(n: Json): AdminNote {
+  return {
+    id: n.id as string,
+    authorName: n.author_name as string,
+    body: n.body as string,
+    createdAt: n.created_at as string,
   };
 }
 
@@ -705,6 +759,113 @@ export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
           p_dispute: disputeId,
           p_actor: actorId,
           p_body: body,
+        }),
+      );
+    },
+
+    async adminListDisputes(actorId, input) {
+      const r = await rpc<{ items: Json[]; has_more: boolean }>('fn_admin_list_disputes', {
+        p_actor: actorId,
+        p_status: input.status ?? null,
+        p_category: input.category ?? null,
+        p_cursor_ts: input.cursor?.updatedAt ?? null,
+        p_cursor_id: input.cursor?.id ?? null,
+        p_limit: input.limit,
+      });
+      return {
+        items: r.items.map((i) => ({
+          id: i.id as string,
+          reference: i.reference as string,
+          transactionId: i.transaction_id as string,
+          transactionReference: i.transaction_reference as string,
+          title: i.title as string,
+          amountKobo: Number(i.amount_kobo),
+          category: i.category as DisputeCategory,
+          status: i.status as DisputeStatus,
+          raisedByRole: (i.raised_by_role as PartyRole | null) ?? null,
+          createdAt: i.created_at as string,
+          updatedAt: i.updated_at as string,
+        })),
+        hasMore: r.has_more,
+      };
+    },
+
+    async adminGetCaseFile(disputeId, actorId) {
+      const r = await rpc<Json>('fn_admin_case_file', { p_dispute: disputeId, p_actor: actorId });
+      const t = r.transaction as Json;
+      const pay = t.payment as Json | null;
+      const person = (p: unknown) => {
+        const x = p as Json | null;
+        return x ? { name: x.name as string, email: x.email as string } : null;
+      };
+      return {
+        dispute: mapDispute(r.dispute as Json),
+        transaction: {
+          id: t.id as string,
+          reference: t.reference as string,
+          title: t.title as string,
+          description: t.description as string,
+          amountKobo: Number(t.amount_kobo),
+          status: t.status as TxnStatus,
+          preDisputeStatus: (t.pre_dispute_status as TxnStatus | null) ?? null,
+          deliveryMethod: t.delivery_method as string,
+          carrier: (t.carrier as string | null) ?? null,
+          trackingRef: (t.tracking_ref as string | null) ?? null,
+          inspectionResult: (t.inspection_result as InspectionResult | null) ?? null,
+          payment: pay
+            ? {
+                reference: pay.reference as string,
+                status: pay.status as PaymentRecord['status'],
+                amountKobo: Number(pay.amount_kobo),
+                createdAt: pay.created_at as string,
+              }
+            : null,
+          createdAt: t.created_at as string,
+        },
+        buyer: person(r.buyer),
+        seller: person(r.seller),
+        evidence: ((r.evidence as Json[] | null) ?? []).map(mapEvidence),
+        adminNotes: ((r.admin_notes as Json[] | null) ?? []).map(mapAdminNote),
+        timeline: ((r.timeline as Json[] | null) ?? []).map((e) => ({
+          action: e.action as string,
+          fromStatus: (e.from_status as TxnStatus | null) ?? null,
+          toStatus: (e.to_status as TxnStatus | null) ?? null,
+          actorType: e.actor_type as string,
+          actorPartyRole: (e.actor_party_role as PartyRole | null) ?? null,
+          visibility: e.visibility as 'PARTIES' | 'ADMIN',
+          createdAt: e.created_at as string,
+        })),
+      };
+    },
+
+    async adminUpdateDisputeStatus(disputeId, actorId, status) {
+      return mapDispute(
+        await rpc<Json>('fn_update_dispute_status', {
+          p_dispute: disputeId,
+          p_actor: actorId,
+          p_status: status,
+        }),
+      );
+    },
+
+    async adminAddNote(disputeId, actorId, body) {
+      return mapAdminNote(
+        await rpc<Json>('fn_add_admin_note', {
+          p_dispute: disputeId,
+          p_actor: actorId,
+          p_body: body,
+        }),
+      );
+    },
+
+    async adminResolveDispute(disputeId, actorId, input) {
+      return mapDispute(
+        await rpc<Json>('fn_resolve_dispute', {
+          p_dispute: disputeId,
+          p_actor: actorId,
+          p_outcome: input.outcome,
+          p_summary: input.resolutionSummary,
+          p_internal_note: input.internalNote ?? null,
         }),
       );
     },
