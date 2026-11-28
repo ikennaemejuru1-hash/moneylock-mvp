@@ -1,0 +1,28 @@
+{
+  "name": "@moneylock/shared",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Shared validation schemas, constants and types for MoneyLock.",
+  "type": "module",
+  "exports": {
+    ".": {
+      "@moneylock/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./testing": {
+      "@moneylock/source": "./src/testing/fakeKeys.ts"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}

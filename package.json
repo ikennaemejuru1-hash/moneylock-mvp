@@ -1,0 +1,40 @@
+{
+  "name": "moneylock-mvp",
+  "version": "0.0.0",
+  "private": true,
+  "description": "MoneyLock: escrow-style transaction-protection workflow for online buyers and sellers. All payments are simulated.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "workspaces": [
+    "packages/shared",
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev": "npm run dev:api & npm run dev:web; wait",
+    "dev:api": "npm run dev -w @moneylock/api",
+    "dev:web": "npm run dev -w @moneylock/web",
+    "build": "npm run build -w @moneylock/shared && npm run build -w @moneylock/api && npm run build -w @moneylock/web",
+    "typecheck": "tsc -p tsconfig.json && npm run typecheck --workspaces --if-present",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "npm run test --workspaces --if-present",
+    "check:secrets": "node scripts/check-secrets.mjs",
+    "ci": "npm run check:secrets && npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "^10.16.0",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "eslint-plugin-react-refresh": "^0.5.8",
+    "globals": "^17.14.0",
+    "prettier": "^3.10.1",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  }
+}
