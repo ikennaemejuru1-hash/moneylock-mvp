@@ -69,8 +69,8 @@ Requirement numbers refer to `requirements.md`.
 - [x] 7.4 Tests: non-admin 403; admin cannot resolve own transaction; each outcome's transaction and payment state; `RESUME_TRANSACTION` restores pre-dispute status; concurrent resolve → one success; admin views logged
 
 ## Phase 8: Polish and release
-- [ ] 8.1 Landing page, empty states, skeletons, toasts, motion pass
-- [ ] 8.2 Accessibility and responsive QA (360 / 768 / 1280 px)
+- [x] 8.1 Landing page, empty states, skeletons, toasts, motion pass
+- [x] 8.2 Accessibility and responsive QA (360 / 768 / 1280 px) (implemented with responsive classes and unit tests; not verified in a real browser)
 - [x] 8.3 Security review: headers, CORS, rate limits, log redaction, dependency audit (0 vulnerabilities), Redis rate-limit store decision (deferred, documented in README)
 - [x] 8.4 (documented in README) Pre-pilot checklist: email confirmation on, SMTP, `REQUIRE_EMAIL_VERIFIED=true`, evidence cleanup job, schedule `fn_purge_idempotency_keys()` daily, EXIF/malware decision
 - [ ] 8.5 (skipped: no browsers available) Playwright smoke test of the full flow

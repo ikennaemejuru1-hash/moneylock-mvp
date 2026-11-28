@@ -24,6 +24,8 @@ import { useAccessToken } from '../features/transactions/useAccessToken';
 import { useIdempotencyKey } from '../features/transactions/useIdempotencyKey';
 import { ApiError } from '../lib/apiClient';
 import { NotFoundPage } from './NotFoundPage';
+import { SkeletonPage } from '../components/feedback/Skeleton';
+import { useToast } from '../components/feedback/toastContext';
 
 function NoteForm({ id, accessToken }: { id: string; accessToken: string }) {
   const queryClient = useQueryClient();
@@ -83,6 +85,7 @@ function ResolveForm({ file, accessToken }: { file: AdminCaseFile; accessToken: 
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const toast = useToast();
   const resolve = useMutation({
     mutationFn: (selected: DisputeOutcome) =>
       adminApi.resolve(
@@ -98,6 +101,7 @@ function ResolveForm({ file, accessToken }: { file: AdminCaseFile; accessToken: 
     onSuccess: () => {
       key.renew();
       setError(null);
+      toast.show('Dispute resolved.');
       void queryClient.invalidateQueries({ queryKey: ['admin-dispute', id] });
       void queryClient.invalidateQueries({ queryKey: ['admin-disputes'] });
     },
@@ -224,11 +228,7 @@ export function AdminDisputePage() {
   });
 
   if (query.isPending) {
-    return (
-      <p role="status" className="px-4 py-16 text-center text-ink-500">
-        Loading case file…
-      </p>
-    );
+    return <SkeletonPage label="Loading case file…" />;
   }
   if (query.isError) {
     if (query.error instanceof ApiError && query.error.status === 404) return <NotFoundPage />;

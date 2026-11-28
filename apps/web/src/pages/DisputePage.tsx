@@ -24,6 +24,7 @@ import { formatDateTime } from '../features/transactions/labels';
 import { useAccessToken } from '../features/transactions/useAccessToken';
 import { ApiError } from '../lib/apiClient';
 import { NotFoundPage } from './NotFoundPage';
+import { SkeletonPage } from '../components/feedback/Skeleton';
 
 function StatementForm({ id, accessToken }: { id: string; accessToken: string }) {
   const queryClient = useQueryClient();
@@ -103,11 +104,7 @@ export function DisputePage() {
   });
 
   if (dispute.isPending) {
-    return (
-      <p role="status" className="px-4 py-16 text-center text-ink-500">
-        Loading dispute…
-      </p>
-    );
+    return <SkeletonPage label="Loading dispute…" />;
   }
   if (dispute.isError) {
     if (dispute.error instanceof ApiError && dispute.error.status === 404) return <NotFoundPage />;

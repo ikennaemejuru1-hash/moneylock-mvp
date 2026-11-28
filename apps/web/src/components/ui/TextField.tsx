@@ -21,7 +21,7 @@ export function TextField({ label, error, id, ...props }: TextFieldProps) {
         {...props}
       />
       {error ? (
-        <p id={errorId} className="mt-1 text-sm text-red-700">
+        <p id={errorId} role="alert" className="mt-1 text-sm text-danger-700">
           {error}
         </p>
       ) : null}

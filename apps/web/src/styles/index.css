@@ -60,6 +60,32 @@
   :focus-visible {
     @apply outline-2 outline-offset-2 outline-brand-600;
   }
+
+  /* Long references, links and codes wrap instead of forcing horizontal scroll on 360 px screens. */
+  main {
+    overflow-wrap: anywhere;
+  }
+
+  img,
+  video,
+  svg {
+    max-width: 100%;
+  }
+
+  /* Controls keep a usable touch target on small screens. */
+  input,
+  select,
+  textarea {
+    font-size: max(1rem, 16px);
+  }
+
+  @media (min-width: 40rem) {
+    input,
+    select,
+    textarea {
+      font-size: inherit;
+    }
+  }
 }
 
 /* Tabular numerals keep amounts aligned. */

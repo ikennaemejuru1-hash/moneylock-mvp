@@ -6,6 +6,7 @@ import { TextField } from '../../components/ui/TextField';
 import { ApiError } from '../../lib/apiClient';
 import { transactionsApi } from '../transactions/api';
 import { formatDateTime } from '../transactions/labels';
+import { useToast } from '../../components/feedback/toastContext';
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'Something went wrong. Please try again.';
@@ -41,10 +42,12 @@ export function BuyerCodeCard({ txn, accessToken, onUpdated }: CardProps) {
     staleTime: 0,
     refetchOnWindowFocus: false,
   });
+  const toast = useToast();
   const reissue = useMutation({
     mutationFn: () => transactionsApi.reissueOtp(accessToken, txn.id),
     onSuccess: (updated) => {
       setError(null);
+      toast.show('A new delivery code was issued.', 'info');
       onUpdated(updated);
       void queryClient.invalidateQueries({ queryKey: otpKey });
     },
@@ -121,12 +124,14 @@ export function SellerCodeCard({ txn, accessToken, onUpdated }: CardProps) {
   const [linkError, setLinkError] = useState<string | null>(null);
   const [issued, setIssued] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const toast = useToast();
 
   const verify = useMutation({
     mutationFn: () => transactionsApi.verifyOtp(accessToken, txn.id, otp.trim()),
     onSuccess: (updated) => {
       setError(null);
       setOtp('');
+      toast.show('Delivery code confirmed.');
       onUpdated(updated);
     },
     onError: (e) => {
@@ -171,8 +176,10 @@ export function SellerCodeCard({ txn, accessToken, onUpdated }: CardProps) {
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);
+      toast.show('Courier link copied.');
     } catch {
       setCopied(false);
+      toast.show('Could not copy the link. Select it and copy manually.', 'error');
     }
   }
 

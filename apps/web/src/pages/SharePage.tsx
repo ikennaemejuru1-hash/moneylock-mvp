@@ -10,6 +10,8 @@ import { buttonClasses } from '../components/ui/buttonClasses';
 import { transactionsApi } from '../features/transactions/api';
 import { ApiError } from '../lib/apiClient';
 import { NotFoundPage } from './NotFoundPage';
+import { useToast } from '../components/feedback/toastContext';
+import { SkeletonPage } from '../components/feedback/Skeleton';
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'Something went wrong. Please try again.';
@@ -33,9 +35,11 @@ export function SharePage() {
   });
 
   const accessToken = session?.accessToken ?? '';
+  const toast = useToast();
   const accept = useMutation({
     mutationFn: () => transactionsApi.accept(accessToken, token),
     onSuccess: async (txn) => {
+      toast.show('Terms accepted. The deal has started.');
       await queryClient.invalidateQueries({ queryKey: ['transactions'] });
       void navigate(`/app/transactions/${txn.id}`);
     },
@@ -48,6 +52,7 @@ export function SharePage() {
     onSuccess: () => {
       setError(null);
       setDeclined(true);
+      toast.show('You declined these terms.', 'info');
     },
     onError: (e) => {
       setError(errorMessage(e));
@@ -55,11 +60,7 @@ export function SharePage() {
   });
 
   if (preview.isPending) {
-    return (
-      <p role="status" className="px-4 py-16 text-center text-ink-500">
-        Loading…
-      </p>
-    );
+    return <SkeletonPage label="Loading…" />;
   }
   if (preview.isError) {
     if (preview.error instanceof ApiError && preview.error.status === 404) return <NotFoundPage />;

@@ -18,6 +18,8 @@ import { adminApi } from '../features/admin/api';
 import { DisputeStatusBadge } from '../features/disputes/DisputeParts';
 import { formatDateTime } from '../features/transactions/labels';
 import { useAccessToken } from '../features/transactions/useAccessToken';
+import { EmptyState } from '../components/feedback/EmptyState';
+import { SkeletonList } from '../components/feedback/Skeleton';
 
 export function AdminDisputesPage() {
   const accessToken = useAccessToken();
@@ -79,17 +81,15 @@ export function AdminDisputesPage() {
 
       <div className="mt-6">
         {list.isPending ? (
-          <p role="status" className="text-ink-500">
-            Loading disputes…
-          </p>
+          <SkeletonList label="Loading disputes…" />
         ) : list.isError ? (
           <p role="alert" className="text-danger-700">
             We could not load the disputes. Please try again.
           </p>
         ) : items.length === 0 ? (
-          <p className="rounded-2xl bg-white p-6 text-ink-700 ring-1 ring-ink-100">
-            No disputes match these filters.
-          </p>
+          <EmptyState title="No disputes match these filters.">
+            Try a different status or category.
+          </EmptyState>
         ) : (
           <ul className="space-y-3">
             {items.map((d) => (

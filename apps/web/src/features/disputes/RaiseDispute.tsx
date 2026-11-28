@@ -16,6 +16,7 @@ import { Card } from '../delivery/DeliveryCards';
 import { useIdempotencyKey } from '../transactions/useIdempotencyKey';
 import { disputesApi } from './api';
 import { errorMessage } from './format';
+import { useToast } from '../../components/feedback/toastContext';
 
 /**
  * The "Raise a Dispute" button and the complaint form. Submitting freezes the transaction and
@@ -39,11 +40,13 @@ export function RaiseDispute({
   const [fieldError, setFieldError] = useState<string | undefined>();
   const [error, setError] = useState<string | null>(null);
 
+  const toast = useToast();
   const raise = useMutation({
     mutationFn: (body: { category: DisputeCategory; description: string }) =>
       disputesApi.raise(accessToken, txn.id, body, key.key()),
     onSuccess: (dispute) => {
       key.renew();
+      toast.show('Dispute raised. An administrator will review it.');
       void queryClient.invalidateQueries({ queryKey: ['transaction', txn.id] });
       void queryClient.invalidateQueries({ queryKey: ['transactions'] });
       void navigate(`/app/disputes/${dispute.id}`, { state: { submitted: true } });

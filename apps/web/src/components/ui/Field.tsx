@@ -33,7 +33,7 @@ function Wrapper({
         </p>
       ) : null}
       {error ? (
-        <p id={`${id}-error`} className="mt-1 text-sm text-danger-700">
+        <p id={`${id}-error`} role="alert" className="mt-1 text-sm text-danger-700">
           {error}
         </p>
       ) : null}

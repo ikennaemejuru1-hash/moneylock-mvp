@@ -1,5 +1,6 @@
 import { SIMULATION_NOTICE } from '@moneylock/shared';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
 import { createTestRouter } from './router';
@@ -34,5 +35,24 @@ describe('App shell', () => {
     renderAt('/no-such-page');
     expect(screen.getByRole('heading', { name: /page not found/i })).toBeInTheDocument();
     expect(screen.getByRole('note', { name: /simulated payments notice/i })).toBeInTheDocument();
+  });
+
+  it('explains the flow and links to sign up from the landing page', () => {
+    renderAt('/');
+    expect(screen.getByText(/no real money moves/i)).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Create a free account' })).toHaveAttribute(
+      'href',
+      '/sign-up',
+    );
+  });
+
+  it('has a mobile menu button that toggles the primary navigation', async () => {
+    const user = userEvent.setup();
+    renderAt('/');
+    const button = screen.getByRole('button', { name: 'Menu' });
+    expect(button).toHaveAttribute('aria-expanded', 'false');
+    await user.click(button);
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    expect(button).toHaveAttribute('aria-controls', 'primary-nav');
   });
 });

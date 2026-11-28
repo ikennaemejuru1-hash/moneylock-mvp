@@ -6,6 +6,8 @@ import { TextField } from '../components/ui/TextField';
 import { courierApi } from '../features/transactions/api';
 import { ApiError } from '../lib/apiClient';
 import { NotFoundPage } from './NotFoundPage';
+import { useToast } from '../components/feedback/toastContext';
+import { SkeletonPage } from '../components/feedback/Skeleton';
 
 /** Public courier page (design 6). Shows the item name, the buyer's first name and code entry. */
 export function CourierPage() {
@@ -19,11 +21,13 @@ export function CourierPage() {
     queryFn: () => courierApi.view(token),
     retry: false,
   });
+  const toast = useToast();
   const verify = useMutation({
     mutationFn: () => courierApi.verify(token, otp.trim()),
     onSuccess: () => {
       setError(null);
       setDone(true);
+      toast.show('Delivery confirmed.');
     },
     onError: (e) => {
       setOtp('');
@@ -32,11 +36,7 @@ export function CourierPage() {
   });
 
   if (view.isPending) {
-    return (
-      <p role="status" className="px-4 py-16 text-center text-ink-500">
-        Loading…
-      </p>
-    );
+    return <SkeletonPage label="Loading…" />;
   }
   if (view.isError) {
     if (view.error instanceof ApiError && view.error.status === 404) return <NotFoundPage />;

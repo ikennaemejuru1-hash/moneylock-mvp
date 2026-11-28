@@ -4,7 +4,7 @@ MoneyLock is an escrow-style transaction-protection workflow for online buyers a
 
 > **MVP notice.** All payments are simulated. MoneyLock does not collect, hold, release or refund real money, does not collect card or bank details, and is not a licensed escrow service.
 
-**Status:** Phases 0 to 7 are implemented (auth, transactions, simulated payment, dispatch, delivery code, inspection, disputes, admin review). Phase 8 (release polish) is partly done; see "Not verified" below. See [`.kiro/specs/moneylock-mvp/`](.kiro/specs/moneylock-mvp/) for requirements, design and the phased task plan.
+**Status:** Phases 0 to 7 are implemented (auth, transactions, simulated payment, dispatch, delivery code, inspection, disputes, admin review). Phase 8 (release polish) is done except the Playwright smoke test; see "Not verified" below. See [`.kiro/specs/moneylock-mvp/`](.kiro/specs/moneylock-mvp/) for requirements, design and the phased task plan.
 
 ## Stack
 
@@ -194,7 +194,7 @@ Automated tests cover the SQL (in pglite), API workflows (in-memory fake) and we
 - The Vercel deployment itself (`vercel.json` routing, the `api/index.ts` function, cold start with production env).
 - `npm run seed:dev` (needs local Supabase and Docker).
 - The end-to-end browser flow. No Playwright smoke test exists, because browsers are not available in the build environment. Do the multi-account walkthrough above by hand.
-- The Phase 8 UI polish (landing page redesign, skeleton loaders, toasts, motion) and the 360/768/1280 px accessibility pass were not done.
+- The UI polish (landing page, skeleton loaders, toasts, empty states, motion, collapsible mobile nav, aria-live form errors) is implemented and unit tested, but the 360/768/1280 px layouts were not checked in a real browser, and no automated accessibility audit (axe, Lighthouse) was run.
 
 ## Dependency audit
 

@@ -17,6 +17,8 @@ import { buttonClasses } from '../components/ui/buttonClasses';
 import { transactionsApi } from '../features/transactions/api';
 import { formatDateTime } from '../features/transactions/labels';
 import { apiRequest } from '../lib/apiClient';
+import { EmptyState } from '../components/feedback/EmptyState';
+import { SkeletonList } from '../components/feedback/Skeleton';
 
 const TABS: { role: PartyRole; label: string; path: string }[] = [
   { role: 'BUYER', label: 'Buying', path: '/app/buying' },
@@ -82,7 +84,7 @@ export function DashboardPage() {
       </div>
 
       <div className="mt-8 flex flex-wrap items-center justify-between gap-3">
-        <nav aria-label="Dashboard views" className="flex gap-2">
+        <nav aria-label="Dashboard views" className="flex flex-wrap gap-2">
           {TABS.map((tab) => (
             <Link
               key={tab.role}
@@ -123,26 +125,28 @@ export function DashboardPage() {
 
       <div className="mt-4">
         {list.isPending ? (
-          <p role="status" className="text-ink-500">
-            Loading transactions…
-          </p>
+          <SkeletonList label="Loading transactions…" />
         ) : list.isError ? (
           <p role="alert" className="text-danger-700">
             We could not load your transactions. Please try again.
           </p>
         ) : items.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-ink-300 bg-white p-8 text-center">
-            <p className="font-semibold text-ink-900">
-              {status
+          <EmptyState
+            title={
+              status
                 ? 'No transactions with this status.'
                 : role === 'BUYER'
                   ? 'You are not buying anything yet.'
-                  : 'You are not selling anything yet.'}
-            </p>
-            <p className="mt-1 text-sm text-ink-500">
-              Create a transaction and share the link with the other party.
-            </p>
-          </div>
+                  : 'You are not selling anything yet.'
+            }
+            action={
+              <Link to="/app/transactions/new" className={buttonClasses('accent', 'md')}>
+                New transaction
+              </Link>
+            }
+          >
+            Create a transaction and share the link with the other party.
+          </EmptyState>
         ) : (
           <ul className="space-y-3">
             {items.map((t) => (

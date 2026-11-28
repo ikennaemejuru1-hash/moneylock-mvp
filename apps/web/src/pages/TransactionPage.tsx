@@ -30,6 +30,8 @@ import { useAccessToken } from '../features/transactions/useAccessToken';
 import { useIdempotencyKey } from '../features/transactions/useIdempotencyKey';
 import { ApiError } from '../lib/apiClient';
 import { NotFoundPage } from './NotFoundPage';
+import { useToast } from '../components/feedback/toastContext';
+import { SkeletonPage } from '../components/feedback/Skeleton';
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'Something went wrong. Please try again.';
@@ -37,13 +39,16 @@ function errorMessage(error: unknown): string {
 
 function ShareLinkCard({ token }: { token: string }) {
   const [copied, setCopied] = useState(false);
+  const toast = useToast();
   const url = `${window.location.origin}/t/${token}`;
   async function copy() {
     try {
       await navigator.clipboard.writeText(url);
       setCopied(true);
+      toast.show('Share link copied.');
     } catch {
       setCopied(false);
+      toast.show('Could not copy the link. Select it and copy manually.', 'error');
     }
   }
   return (
@@ -74,6 +79,7 @@ export function TransactionPage() {
   const accessToken = useAccessToken();
   const queryClient = useQueryClient();
   const payKey = useIdempotencyKey();
+  const toast = useToast();
   const [outcome, setOutcome] = useState<PaymentOutcome>('SUCCESS');
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -103,11 +109,14 @@ export function TransactionPage() {
           ? null
           : 'The simulated payment failed. Nothing was charged. You can try again.',
       );
+      if (updated.status === 'PAYMENT_SECURED') toast.show('Simulated payment secured.');
+      else toast.show('Payment failed. Nothing was charged.', 'error');
       onUpdated(updated);
     },
     onError: (e) => {
       setNotice(null);
       setActionError(errorMessage(e));
+      toast.show(errorMessage(e), 'error');
     },
   });
 
@@ -119,6 +128,7 @@ export function TransactionPage() {
       }),
     onSuccess: (updated) => {
       setActionError(null);
+      toast.show('Order marked as dispatched.');
       onUpdated(updated);
     },
     onError: (e) => {
@@ -131,6 +141,7 @@ export function TransactionPage() {
     onSuccess: (updated) => {
       setActionError(null);
       setConfirmCancel(false);
+      toast.show('Transaction cancelled.', 'info');
       onUpdated(updated);
     },
     onError: (e) => {
@@ -139,11 +150,7 @@ export function TransactionPage() {
   });
 
   if (txn.isPending) {
-    return (
-      <p role="status" className="px-4 py-16 text-center text-ink-500">
-        Loading transaction…
-      </p>
-    );
+    return <SkeletonPage label="Loading transaction…" />;
   }
   if (txn.isError) {
     if (txn.error instanceof ApiError && txn.error.status === 404) return <NotFoundPage />;

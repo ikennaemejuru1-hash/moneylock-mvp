@@ -7,7 +7,9 @@ import {
   Truck,
   type LucideIcon,
 } from 'lucide-react';
+import { Link } from 'react-router';
 import { ButtonLink } from '../components/ui/Button';
+import { buttonClasses } from '../components/ui/buttonClasses';
 
 interface Step {
   title: string;
@@ -68,10 +70,17 @@ export function HomePage() {
             verified delivery, buyer inspection and fair dispute review.
           </p>
           <div className="animate-fade-up mt-10 flex flex-col gap-3 sm:flex-row">
-            <ButtonLink href="#how-it-works" variant="accent" size="lg">
+            <Link to="/sign-up" className={buttonClasses('accent', 'lg')}>
+              Create a free account
+            </Link>
+            <ButtonLink href="#how-it-works" variant="secondary" size="lg">
               See how it works
             </ButtonLink>
           </div>
+          <p className="animate-fade-up mt-6 max-w-2xl rounded-xl bg-white/10 px-4 py-3 text-sm text-ink-100 ring-1 ring-white/20">
+            This is an MVP for demonstration. No real money moves: every payment is simulated and
+            nobody is ever asked for card or bank details.
+          </p>
         </div>
       </section>
 
@@ -98,6 +107,21 @@ export function HomePage() {
             </li>
           ))}
         </ol>
+      </section>
+
+      <section className="bg-white">
+        <div className="mx-auto flex max-w-6xl flex-col items-start gap-4 px-4 py-14 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="text-2xl font-bold text-ink-950">Try the full flow in minutes</h2>
+            <p className="mt-1 max-w-xl text-ink-500">
+              Sign up, create a transaction, then open the share link in another browser profile to
+              play the other party.
+            </p>
+          </div>
+          <Link to="/sign-up" className={buttonClasses('primary', 'lg')}>
+            Get started
+          </Link>
+        </div>
       </section>
     </>
   );

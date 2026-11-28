@@ -24,6 +24,7 @@ import {
   OPTION_YES,
   checkEvidenceFile,
 } from './evidenceRules';
+import { useToast } from '../../components/feedback/toastContext';
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'Something went wrong. Please try again.';
@@ -233,11 +234,13 @@ export function FinalAcceptanceCard({ txn, accessToken, onUpdated }: CardProps) 
   const key = useIdempotencyKey();
   const [confirmed, setConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const toast = useToast();
   const accept = useMutation({
     mutationFn: () => transactionsApi.finalAcceptance(accessToken, txn.id, key.key()),
     onSuccess: (updated) => {
       key.renew();
       setError(null);
+      toast.show('Purchase accepted. The simulated payment is released.');
       onUpdated(updated);
     },
     onError: (e) => {
