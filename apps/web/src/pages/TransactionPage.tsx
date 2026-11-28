@@ -14,6 +14,12 @@ import { StatusBadge } from '../components/StatusBadge';
 import { Timeline } from '../components/Timeline';
 import { Button } from '../components/ui/Button';
 import { InputField } from '../components/ui/Field';
+import {
+  AwaitingInspectionCard,
+  FinalAcceptanceCard,
+  InspectionCard,
+  ReceiptCard,
+} from '../features/completion/CompletionCards';
 import { BuyerCodeCard, Card, SellerCodeCard } from '../features/delivery/DeliveryCards';
 import { transactionsApi } from '../features/transactions/api';
 import { formatDateTime } from '../features/transactions/labels';
@@ -146,7 +152,12 @@ export function TransactionPage() {
   }
 
   const t = txn.data;
-  const allowed = allowedActions(t.status, { role: t.myRole, isCreator: t.isCreator });
+  const allowed = allowedActions(
+    t.status,
+    { role: t.myRole, isCreator: t.isCreator },
+    { inspection: t.inspectionResult },
+  );
+  const canFinalAccept = allowed.includes('FINAL_ACCEPT');
   const canPay = allowed.includes('PAY_SUCCESS');
   const canDispatch = allowed.includes('DISPATCH');
   const canCancel = allowed.includes('CANCEL');
@@ -273,14 +284,19 @@ export function TransactionPage() {
         <SellerCodeCard txn={t} accessToken={accessToken} onUpdated={onUpdated} />
       );
   } else if (t.status === 'DELIVERED') {
-    nextAction = (
-      <Card title="Delivered">
-        <p className="text-sm text-ink-700">
-          Delivery was confirmed with the handover code. The simulated payment is still held. It is
-          only released when the buyer inspects the product and gives final acceptance.
-        </p>
-      </Card>
-    );
+    nextAction =
+      t.myRole === 'BUYER' ? (
+        <>
+          <InspectionCard txn={t} accessToken={accessToken} onUpdated={onUpdated} />
+          {canFinalAccept ? (
+            <FinalAcceptanceCard txn={t} accessToken={accessToken} onUpdated={onUpdated} />
+          ) : null}
+        </>
+      ) : (
+        <AwaitingInspectionCard txn={t} accessToken={accessToken} />
+      );
+  } else if (t.status === 'COMPLETED') {
+    nextAction = <ReceiptCard txn={t} accessToken={accessToken} />;
   } else if (t.status === 'CANCELLED') {
     nextAction = (
       <Card title="Cancelled">
@@ -318,7 +334,7 @@ export function TransactionPage() {
         </div>
       </div>
 
-      <Stepper status={t.status} />
+      <Stepper status={t.status} inspected={t.inspectionResult === 'AS_EXPECTED'} />
 
       {notice ? (
         <p role="status" className="rounded-xl bg-attention-100 p-3 text-sm text-attention-700">
@@ -405,7 +421,7 @@ export function TransactionPage() {
               <div>
                 <dt className="text-ink-500">Simulated payment</dt>
                 <dd className="text-ink-900">
-                  {t.payment.reference}, {t.payment.status === 'SECURED' ? 'secured' : 'failed'} (
+                  {t.payment.reference}, {t.payment.status.toLowerCase()} (
                   {formatDateTime(t.payment.createdAt)})
                 </dd>
               </div>

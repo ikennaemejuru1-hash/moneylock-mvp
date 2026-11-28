@@ -17,14 +17,29 @@ const WORKFLOW_ERRORS = {
     422,
     'Too many incorrect attempts. The buyer must issue a new delivery code to continue.',
   ],
+  INSPECTION_REQUIRED: [
+    409,
+    'Final acceptance needs an inspection answer of "Yes, product received as expected."',
+  ],
+  ACTIVE_DISPUTE: [409, 'A dispute is open on this transaction.'],
+  VALIDATION_FAILED: [422, 'The request was not valid.'],
+  EVIDENCE_LIMIT: [
+    422,
+    'You have reached the maximum number of files for this step.',
+    'VALIDATION_FAILED',
+  ],
   BAD_REQUEST: [400, 'The request could not be processed.'],
-} as const satisfies Record<string, readonly [number, string]>;
+} as const satisfies Record<string, readonly [number, string, ErrorCode?]>;
 
 export type WorkflowErrorCode = keyof typeof WORKFLOW_ERRORS;
 
 export function workflowError(code: WorkflowErrorCode, message?: string): AppError {
-  const [status, defaultMessage] = WORKFLOW_ERRORS[code];
-  return new AppError(status, code satisfies ErrorCode, message ?? defaultMessage);
+  const [status, defaultMessage, apiCode] = WORKFLOW_ERRORS[code] as readonly [
+    number,
+    string,
+    ErrorCode?,
+  ];
+  return new AppError(status, apiCode ?? (code as ErrorCode), message ?? defaultMessage);
 }
 
 /** Maps a Postgres error message such as 'ML:INVALID_TRANSITION' to an AppError, if it is one. */

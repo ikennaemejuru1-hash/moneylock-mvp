@@ -6,6 +6,9 @@ import {
   courierLinkIssuedSchema,
   courierViewSchema,
   deliveryOtpResponseSchema,
+  evidenceItemSchema,
+  evidenceUploadSchema,
+  evidenceViewSchema,
   apiErrorBodySchema,
   transition,
   type Actor,
@@ -111,6 +114,36 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       request(h.app)
         .delete(`/api/v1/transactions/${id}/courier-link`)
         .set('Authorization', `Bearer ${u.token}`),
+    inspect: (u: TestUser, id: string, result: string) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/inspection`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({ result }),
+    finalAccept: (
+      u: TestUser,
+      id: string,
+      key: string = randomUUID(),
+      body: object = { confirm: true },
+    ) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/final-acceptance`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .set('Idempotency-Key', key)
+        .send(body),
+    evidence: (u: TestUser, id: string, body: object) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/evidence`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send(body),
+    completeEvidence: (u: TestUser, evidenceId: string) =>
+      request(h.app)
+        .post(`/api/v1/evidence/${evidenceId}/complete`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({}),
+    evidenceUrl: (u: TestUser, evidenceId: string) =>
+      request(h.app)
+        .get(`/api/v1/evidence/${evidenceId}/url`)
+        .set('Authorization', `Bearer ${u.token}`),
     courierView: (token: string) => request(h.app).get(`/api/v1/courier/${token}`),
     courierVerify: (token: string, otp: string) =>
       request(h.app).post(`/api/v1/courier/${token}/verify`).send({ otp }),
@@ -152,6 +185,25 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
     const t = await dispatched();
     expect((await api.verify(seller, t.id, await codeOf(t))).status).toBe(200);
     return t;
+  }
+
+  const photo = {
+    context: 'INSPECTION',
+    fileName: 'front.jpg',
+    mimeType: 'image/jpeg',
+    sizeBytes: 123_456,
+  };
+
+  /** Requests an upload URL, plays the browser, and completes. Returns the evidence id. */
+  async function uploaded(t: { id: string }, body: object = photo) {
+    const req = await api.evidence(buyer, t.id, body);
+    expect(req.status).toBe(201);
+    const up = evidenceUploadSchema.parse(req.body);
+    const b = body as { sizeBytes: number; mimeType: string };
+    h.storage.upload(up.uploadUrl, b.sizeBytes, b.mimeType);
+    const done = await api.completeEvidence(buyer, up.evidenceId);
+    expect(done.status).toBe(200);
+    return up.evidenceId;
   }
 
   /** A 6-digit code that is not `code`. */
@@ -951,6 +1003,329 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
     });
   });
 
+  describe('inspection (Req 10)', () => {
+    it('lets the buyer answer, as its own audit event, without changing the status', async () => {
+      const t = await delivered();
+      const res = await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('DELIVERED');
+      expect(detail.inspectionResult).toBe('AS_EXPECTED');
+      expect(detail.inspectedAt).not.toBeNull();
+      expect(detail.payment?.status).toBe('SECURED');
+      const actions = detail.timeline.map((e) => e.action);
+      expect(actions.slice(-2)).toEqual(['DELIVERY_VERIFIED', 'INSPECTION_RECORDED']);
+      const verified = detail.timeline.find((e) => e.action === 'DELIVERY_VERIFIED');
+      const inspected = detail.timeline.find((e) => e.action === 'INSPECTION_RECORDED');
+      expect(verified?.createdAt).not.toBe(inspected?.createdAt);
+    });
+
+    it('verifying the code alone records no inspection', async () => {
+      const t = await delivered();
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.inspectionResult).toBeNull();
+      expect(detail.inspectedAt).toBeNull();
+    });
+
+    it('can be changed while DELIVERED, and every answer is recorded', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      const res = await api.inspect(buyer, t.id, 'PROBLEM_REPORTED');
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.inspectionResult).toBe('PROBLEM_REPORTED');
+      expect(detail.timeline.filter((e) => e.action === 'INSPECTION_RECORDED')).toHaveLength(2);
+    });
+
+    it('only the buyer, only after delivery, only the two options', async () => {
+      const early = await dispatched();
+      expect((await api.inspect(buyer, early.id, 'AS_EXPECTED')).status).toBe(409);
+      const t = await delivered();
+      expect((await api.inspect(seller, t.id, 'AS_EXPECTED')).status).toBe(403);
+      expect((await api.inspect(carol, t.id, 'AS_EXPECTED')).status).toBe(404);
+      expect((await api.inspect(buyer, t.id, 'MAYBE')).status).toBe(422);
+      expect(
+        transactionDetailSchema.parse((await api.get(buyer, t.id)).body).inspectionResult,
+      ).toBeNull();
+    });
+
+    it('is not possible once completed', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      expect((await api.finalAccept(buyer, t.id)).status).toBe(200);
+      expect((await api.inspect(buyer, t.id, 'PROBLEM_REPORTED')).status).toBe(409);
+    });
+
+    it('highlights the buyer next action on the dashboard', async () => {
+      const t = await delivered();
+      const label = async () =>
+        transactionListSchema
+          .parse((await api.list(buyer, 'as=BUYER&limit=50')).body)
+          .items.find((i) => i.id === t.id)?.actionNeeded;
+      expect(await label()).toBe('Inspect the product');
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      expect(await label()).toBe('Give final acceptance');
+    });
+  });
+
+  describe('final acceptance (Req 11)', () => {
+    it('completes the transaction and releases the payment together', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      const res = await api.finalAccept(buyer, t.id);
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('COMPLETED');
+      expect(detail.payment?.status).toBe('RELEASED');
+      expect(detail.completedAt).not.toBeNull();
+      const last = detail.timeline.at(-1);
+      expect(last).toMatchObject({
+        action: 'FINAL_ACCEPTANCE',
+        fromStatus: 'DELIVERED',
+        toStatus: 'COMPLETED',
+        actorPartyRole: 'BUYER',
+      });
+      const seen = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(seen.status).toBe('COMPLETED');
+      expect(seen.payment?.status).toBe('RELEASED');
+    });
+
+    it('is blocked before delivery, with nothing changed', async () => {
+      const t = await dispatched();
+      const res = await api.finalAccept(buyer, t.id);
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('INVALID_TRANSITION');
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.status).toBe('DISPATCHED');
+      expect(detail.payment?.status).toBe('SECURED');
+    });
+
+    it('is blocked without an AS_EXPECTED inspection (none, or a problem reported)', async () => {
+      const t = await delivered();
+      const none = await api.finalAccept(buyer, t.id);
+      expect(none.status).toBe(409);
+      expect(errorCode(none.body)).toBe('INSPECTION_REQUIRED');
+      await api.inspect(buyer, t.id, 'PROBLEM_REPORTED');
+      const problem = await api.finalAccept(buyer, t.id);
+      expect(problem.status).toBe(409);
+      expect(errorCode(problem.body)).toBe('INSPECTION_REQUIRED');
+      // Changing the answer back to AS_EXPECTED unblocks it; the latest answer counts.
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      await api.inspect(buyer, t.id, 'PROBLEM_REPORTED');
+      expect((await api.finalAccept(buyer, t.id)).status).toBe(409);
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.status).toBe('DELIVERED');
+      expect(detail.payment?.status).toBe('SECURED');
+    });
+
+    it('is blocked for anyone but the buyer', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      expect((await api.finalAccept(seller, t.id)).status).toBe(403);
+      expect((await api.finalAccept(carol, t.id)).status).toBe(404);
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.status).toBe('DELIVERED');
+      expect(detail.payment?.status).toBe('SECURED');
+    });
+
+    it('needs confirm: true and an Idempotency-Key', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      expect((await api.finalAccept(buyer, t.id, randomUUID(), { confirm: false })).status).toBe(
+        422,
+      );
+      expect((await api.finalAccept(buyer, t.id, randomUUID(), {})).status).toBe(422);
+      const noKey = await request(h.app)
+        .post(`/api/v1/transactions/${t.id}/final-acceptance`)
+        .set('Authorization', `Bearer ${buyer.token}`)
+        .send({ confirm: true });
+      expect(noKey.status).toBe(400);
+      expect(transactionDetailSchema.parse((await api.get(buyer, t.id)).body).status).toBe(
+        'DELIVERED',
+      );
+    });
+
+    it('a retry with the same key replays; a second acceptance with a new key is a 409', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      const key = randomUUID();
+      const first = await api.finalAccept(buyer, t.id, key);
+      const replay = await api.finalAccept(buyer, t.id, key);
+      expect(replay.status).toBe(200);
+      expect(replay.headers['idempotent-replay']).toBe('true');
+      expect(replay.body).toEqual(first.body);
+      expect((await api.finalAccept(buyer, t.id)).status).toBe(409);
+    });
+
+    it('concurrent acceptances complete once', async () => {
+      const t = await delivered();
+      await api.inspect(buyer, t.id, 'AS_EXPECTED');
+      const [a, b] = await Promise.all([
+        api.finalAccept(buyer, t.id),
+        api.finalAccept(buyer, t.id),
+      ]);
+      expect([a.status, b.status].sort()).toEqual([200, 409]);
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.timeline.filter((e) => e.action === 'FINAL_ACCEPTANCE')).toHaveLength(1);
+    });
+
+    it('the OTP step alone never completes or releases, whatever follows', async () => {
+      const t = await delivered();
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.status).toBe('DELIVERED');
+      expect(detail.payment?.status).toBe('SECURED');
+      expect(detail.completedAt).toBeNull();
+    });
+  });
+
+  describe('evidence (Req 13)', () => {
+    it('validates type and size before issuing an upload URL', async () => {
+      const t = await delivered();
+      const bad = async (patch: object) => api.evidence(buyer, t.id, { ...photo, ...patch });
+      expect((await bad({ mimeType: 'application/pdf' })).status).toBe(422);
+      expect((await bad({ mimeType: 'image/gif' })).status).toBe(422);
+      expect((await bad({ mimeType: 'text/html' })).status).toBe(422);
+      expect((await bad({ sizeBytes: 10 * 1024 * 1024 + 1 })).status).toBe(422);
+      expect((await bad({ sizeBytes: 0 })).status).toBe(422);
+      expect((await bad({ sizeBytes: 1.5 })).status).toBe(422);
+      expect((await bad({ mimeType: 'video/mp4', sizeBytes: 50 * 1024 * 1024 + 1 })).status).toBe(
+        422,
+      );
+      expect((await bad({ context: 'DISPUTE' })).status).toBe(422);
+      expect((await bad({ fileName: '' })).status).toBe(422);
+      expect((await bad({ fileName: 'x'.repeat(201) })).status).toBe(422);
+      expect((await bad({ extra: true })).status).toBe(422);
+      // Boundaries that are allowed.
+      expect((await bad({ sizeBytes: 10 * 1024 * 1024 })).status).toBe(201);
+      expect((await bad({ mimeType: 'video/webm', sizeBytes: 50 * 1024 * 1024 })).status).toBe(201);
+      for (const mimeType of [
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'video/mp4',
+        'video/quicktime',
+      ]) {
+        expect((await bad({ mimeType })).status, mimeType).toBe(201);
+      }
+    });
+
+    it('limits a transaction to 10 inspection files', async () => {
+      const t = await delivered();
+      for (let i = 0; i < 10; i += 1)
+        expect((await api.evidence(buyer, t.id, photo)).status).toBe(201);
+      const res = await api.evidence(buyer, t.id, photo);
+      expect(res.status).toBe(422);
+      expect(errorCode(res.body)).toBe('VALIDATION_FAILED');
+    });
+
+    it('only the buyer can attach inspection evidence, and only while DELIVERED', async () => {
+      const early = await dispatched();
+      expect((await api.evidence(buyer, early.id, photo)).status).toBe(409);
+      const t = await delivered();
+      expect((await api.evidence(seller, t.id, photo)).status).toBe(403);
+      expect((await api.evidence(carol, t.id, photo)).status).toBe(404);
+    });
+
+    it('stores a verified upload and shows it to both parties, without paths or URLs', async () => {
+      const t = await delivered();
+      const id = await uploaded(t);
+      for (const user of [buyer, seller]) {
+        const res = await api.get(user, t.id);
+        const detail = transactionDetailSchema.parse(res.body);
+        expect(detail.evidence).toHaveLength(1);
+        expect(evidenceItemSchema.parse(detail.evidence[0])).toMatchObject({
+          id,
+          context: 'INSPECTION',
+          fileName: 'front.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: 123_456,
+          uploaderRole: 'BUYER',
+        });
+        const text = JSON.stringify(res.body);
+        expect(text).not.toContain(`${t.id}/`);
+        expect(text).not.toContain('storage.test');
+      }
+      expect((await api.get(carol, t.id)).status).toBe(404);
+    });
+
+    it('does not list a file until it has been uploaded and verified', async () => {
+      const t = await delivered();
+      const req = evidenceUploadSchema.parse((await api.evidence(buyer, t.id, photo)).body);
+      const before = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(before.evidence).toHaveLength(0);
+      expect((await api.evidenceUrl(buyer, req.evidenceId)).status).toBe(404);
+    });
+
+    it('rejects a completion with no stored object', async () => {
+      const t = await delivered();
+      const req = evidenceUploadSchema.parse((await api.evidence(buyer, t.id, photo)).body);
+      const res = await api.completeEvidence(buyer, req.evidenceId);
+      expect(res.status).toBe(422);
+      const again = await api.completeEvidence(buyer, req.evidenceId);
+      expect(again.status).toBe(409);
+    });
+
+    it('rejects and removes an object whose size or type differs from what was declared', async () => {
+      const t = await delivered();
+      for (const actual of [
+        { sizeBytes: 999, mimeType: 'image/jpeg' },
+        { sizeBytes: 123_456, mimeType: 'text/html' },
+      ]) {
+        const req = evidenceUploadSchema.parse((await api.evidence(buyer, t.id, photo)).body);
+        h.storage.upload(req.uploadUrl, actual.sizeBytes, actual.mimeType);
+        const res = await api.completeEvidence(buyer, req.evidenceId);
+        expect(res.status).toBe(422);
+        expect(errorCode(res.body)).toBe('VALIDATION_FAILED');
+        expect(h.storage.removed.some((p) => p.includes(req.evidenceId))).toBe(true);
+        expect((await api.evidenceUrl(buyer, req.evidenceId)).status).toBe(404);
+      }
+      expect(
+        transactionDetailSchema.parse((await api.get(buyer, t.id)).body).evidence,
+      ).toHaveLength(0);
+    });
+
+    it('only the uploader completes an upload; non-parties get nothing', async () => {
+      const t = await delivered();
+      const req = evidenceUploadSchema.parse((await api.evidence(buyer, t.id, photo)).body);
+      h.storage.upload(req.uploadUrl, photo.sizeBytes, photo.mimeType);
+      expect((await api.completeEvidence(seller, req.evidenceId)).status).toBe(403);
+      expect((await api.completeEvidence(carol, req.evidenceId)).status).toBe(404);
+      expect((await api.completeEvidence(buyer, req.evidenceId)).status).toBe(200);
+      expect((await api.completeEvidence(buyer, req.evidenceId)).status).toBe(409);
+    });
+
+    it('issues 5-minute view URLs to the parties only; non-parties cannot get one', async () => {
+      const t = await delivered();
+      const id = await uploaded(t);
+      for (const user of [buyer, seller]) {
+        const res = await api.evidenceUrl(user, id);
+        expect(res.status).toBe(200);
+        expect(res.headers['cache-control']).toContain('no-store');
+        const view = evidenceViewSchema.parse(res.body);
+        expect(view.expiresInSeconds).toBe(300);
+        expect(view.url).toContain(id);
+      }
+      expect(h.storage.viewUrls.every((v) => v.expiresInSeconds === 300)).toBe(true);
+      const before = h.storage.viewUrls.length;
+      expect((await api.evidenceUrl(carol, id)).status).toBe(404);
+      expect((await api.evidenceUrl(dave, id)).status).toBe(404);
+      expect((await api.evidenceUrl(carol, randomUUID())).status).toBe(404);
+      expect((await request(h.app).get(`/api/v1/evidence/${id}/url`)).status).toBe(401);
+      expect((await api.evidenceUrl(carol, 'not-a-uuid')).status).toBe(404);
+      expect(h.storage.viewUrls).toHaveLength(before);
+    });
+
+    it('lets an admin view evidence, but still not an ordinary user', async () => {
+      const t = await delivered();
+      const id = await uploaded(t);
+      await h.makeAdmin(dave.id);
+      expect((await api.evidenceUrl(dave, id)).status).toBe(200);
+      expect((await api.evidenceUrl(carol, id)).status).toBe(404);
+      // Admin views are not part of the party timeline.
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.timeline.map((e) => e.action)).not.toContain('EVIDENCE_VIEWED');
+    });
+  });
+
   describe('timeline (party view)', () => {
     it('lists audit events without actor ids or metadata', async () => {
       const t = await secured();
@@ -991,6 +1366,8 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       'DISPATCH',
       'VERIFY_OTP',
       'REISSUE_OTP',
+      'RECORD_INSPECTION',
+      'FINAL_ACCEPT',
     ];
     const KINDS: Kind[] = ['creator', 'counterparty', 'outsider'];
 
@@ -1054,11 +1431,44 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
         case 'REISSUE_OTP':
           res = await api.reissue(user, t.id);
           break;
+        case 'RECORD_INSPECTION':
+          res = await api.inspect(user, t.id, 'AS_EXPECTED');
+          break;
+        case 'FINAL_ACCEPT':
+          // No inspection has been recorded here, so the shared context is empty too.
+          res = await api.finalAccept(user, t.id);
+          break;
       }
 
       expect(res.status < 300).toBe(expected.ok);
       const after = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
       expect(after.status).toBe(expected.next);
+    });
+  });
+
+  describe('final acceptance agrees with the state machine (design 4.4)', () => {
+    const cases = (['DISPATCHED', 'DELIVERED'] as const).flatMap((status) =>
+      ([null, 'AS_EXPECTED', 'PROBLEM_REPORTED'] as const).flatMap((inspection) =>
+        (['buyer', 'seller', 'outsider'] as const).map((who) => [status, inspection, who] as const),
+      ),
+    );
+
+    it.each(cases)('%s, inspection %s, as %s', async (status, inspection, who) => {
+      const t = status === 'DELIVERED' ? await delivered() : await dispatched();
+      if (inspection && status === 'DELIVERED') await api.inspect(buyer, t.id, inspection);
+      const user = who === 'buyer' ? buyer : who === 'seller' ? seller : carol;
+      const role = who === 'buyer' ? 'BUYER' : who === 'seller' ? 'SELLER' : null;
+      const expected = transition(
+        status,
+        'FINAL_ACCEPT',
+        { role, isCreator: false },
+        { inspection: status === 'DELIVERED' ? inspection : null },
+      );
+      const res = await api.finalAccept(user, t.id);
+      expect(res.status < 300).toBe(expected.ok);
+      const after = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(after.status).toBe(expected.next);
+      expect(after.payment?.status).toBe(expected.ok ? 'RELEASED' : 'SECURED');
     });
   });
 

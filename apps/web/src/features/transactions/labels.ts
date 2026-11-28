@@ -12,6 +12,9 @@ const TIMELINE_LABELS: Record<string, string> = {
   OTP_REISSUED: 'New delivery code issued',
   COURIER_LINK_ISSUED: 'Courier link created',
   COURIER_LINK_REVOKED: 'Courier link revoked',
+  INSPECTION_RECORDED: 'Inspection answer recorded',
+  FINAL_ACCEPTANCE: 'Final acceptance given, simulated payment released',
+  EVIDENCE_ADDED: 'Photo or video added',
   DELIVERY_VERIFIED: 'Delivery confirmed with the handover code',
 };
 

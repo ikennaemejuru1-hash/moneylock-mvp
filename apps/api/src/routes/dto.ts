@@ -22,7 +22,7 @@ export function toSummary(rec: TransactionSummaryRecord, userId: string): Transa
     status: rec.status,
     myRole,
     counterpartyName: myRole === 'BUYER' ? rec.sellerName : rec.buyerName,
-    actionNeeded: nextActionFor(rec.status, myRole)?.label ?? null,
+    actionNeeded: nextActionFor(rec.status, myRole, rec.inspectionResult)?.label ?? null,
     updatedAt: rec.updatedAt,
   };
 }
@@ -47,6 +47,10 @@ export function toDetail(rec: TransactionRecord, userId: string): TransactionDet
     paidAt: rec.paidAt,
     dispatchedAt: rec.dispatchedAt,
     deliveredAt: rec.deliveredAt,
+    inspectionResult: rec.inspectionResult,
+    inspectedAt: rec.inspectedAt,
+    completedAt: rec.completedAt,
+    evidence: rec.evidence,
     cancelledAt: rec.cancelledAt,
     deliveryCode: rec.deliveryCode
       ? {

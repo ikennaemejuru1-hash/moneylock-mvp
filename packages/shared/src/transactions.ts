@@ -1,7 +1,13 @@
 import { z } from 'zod';
-import { CURRENCY, OTP_LENGTH } from './constants.js';
+import {
+  CURRENCY,
+  EVIDENCE_MAX_IMAGE_BYTES,
+  EVIDENCE_MAX_VIDEO_BYTES,
+  EVIDENCE_MIME_TYPES,
+  OTP_LENGTH,
+} from './constants.js';
 import { MAX_AMOUNT_KOBO, MIN_AMOUNT_KOBO } from './money.js';
-import { PARTY_ROLES, TXN_STATUSES } from './stateMachine.js';
+import { INSPECTION_RESULTS, PARTY_ROLES, TXN_STATUSES } from './stateMachine.js';
 
 export const partyRoleSchema = z.enum(PARTY_ROLES);
 export const txnStatusSchema = z.enum(TXN_STATUSES);
@@ -61,6 +67,64 @@ export const dispatchBodySchema = z.strictObject({
 export const otpBodySchema = z.strictObject({
   otp: z.string().regex(new RegExp(`^\\d{${OTP_LENGTH}}$`), `Enter the ${OTP_LENGTH}-digit code`),
 });
+
+export const inspectionResultSchema = z.enum(INSPECTION_RESULTS);
+export const inspectionBodySchema = z.strictObject({ result: inspectionResultSchema });
+
+export const finalAcceptanceBodySchema = z.strictObject({
+  confirm: z.literal(true, 'You must confirm to complete the transaction'),
+});
+
+export const EVIDENCE_CONTEXTS = ['INSPECTION'] as const;
+const evidenceMimeSchema = z.enum(
+  Object.keys(EVIDENCE_MIME_TYPES) as [keyof typeof EVIDENCE_MIME_TYPES],
+  { error: 'Use a JPEG, PNG, WebP or HEIC photo, or an MP4, MOV or WebM video' },
+);
+
+export const evidenceRequestBodySchema = z
+  .strictObject({
+    context: z.enum(EVIDENCE_CONTEXTS),
+    fileName: z.string().trim().min(1, 'Required').max(200, 'Must be at most 200 characters'),
+    mimeType: evidenceMimeSchema,
+    sizeBytes: z.number().int().min(1, 'The file is empty'),
+  })
+  .superRefine((body, ctx) => {
+    const kind = EVIDENCE_MIME_TYPES[body.mimeType]?.kind;
+    const max = kind === 'video' ? EVIDENCE_MAX_VIDEO_BYTES : EVIDENCE_MAX_IMAGE_BYTES;
+    if (body.sizeBytes > max) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['sizeBytes'],
+        message:
+          kind === 'video' ? 'Videos must be 50 MB or smaller' : 'Photos must be 10 MB or smaller',
+      });
+    }
+  });
+export type EvidenceRequestBody = z.infer<typeof evidenceRequestBodySchema>;
+
+export const evidenceItemSchema = z.object({
+  id: z.uuid(),
+  context: z.enum(['INSPECTION', 'DISPUTE']),
+  fileName: z.string(),
+  mimeType: z.string(),
+  sizeBytes: z.number().int(),
+  uploaderRole: partyRoleSchema.nullable(),
+  createdAt: z.string(),
+});
+export type EvidenceItem = z.infer<typeof evidenceItemSchema>;
+
+export const evidenceUploadSchema = z.object({
+  evidenceId: z.uuid(),
+  uploadUrl: z.string(),
+  expiresInSeconds: z.number().int(),
+});
+export type EvidenceUpload = z.infer<typeof evidenceUploadSchema>;
+
+export const evidenceViewSchema = z.object({
+  url: z.string(),
+  expiresInSeconds: z.number().int(),
+});
+export type EvidenceView = z.infer<typeof evidenceViewSchema>;
 
 export const MAX_PAGE_SIZE = 50;
 export const DEFAULT_PAGE_SIZE = 20;
@@ -170,6 +234,11 @@ export const transactionDetailSchema = transactionSummarySchema.extend({
   dispatchedAt: z.string().nullable(),
   cancelledAt: z.string().nullable(),
   deliveredAt: z.string().nullable(),
+  inspectionResult: inspectionResultSchema.nullable(),
+  inspectedAt: z.string().nullable(),
+  completedAt: z.string().nullable(),
+  /** Uploaded and verified files. Never contains storage paths or URLs. */
+  evidence: z.array(evidenceItemSchema),
   /** Null once the code is used or before dispatch. */
   deliveryCode: deliveryCodeStateSchema.nullable(),
   /** Seller only: the active courier link, if any. */

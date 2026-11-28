@@ -368,7 +368,7 @@ describe('delivery code (Req 8, 9)', () => {
 
     await user.type(screen.getByLabelText('Delivery code'), '482913');
     await user.click(screen.getByRole('button', { name: 'Confirm delivery' }));
-    expect(await screen.findByText(/payment is still held/i)).toBeInTheDocument();
+    expect(await screen.findByText(/buyer now inspects the product/i)).toBeInTheDocument();
     expect(screen.getByText('Delivery confirmed with the handover code')).toBeInTheDocument();
     expect(screen.queryByText('Payment released')).not.toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'Completed' })).not.toBeInTheDocument();
@@ -412,5 +412,135 @@ describe('delivery code (Req 8, 9)', () => {
     installFakeApi([sam, bola]);
     renderAs(`/d/${'Z'.repeat(43)}`, null);
     expect(await screen.findByText('This link is no longer active')).toBeInTheDocument();
+  });
+});
+
+describe('inspection, final acceptance and evidence (Req 10, 11, 13)', () => {
+  async function deliveredDeal() {
+    const api = installFakeApi([sam, bola, eve]);
+    const t = await seed(sam);
+    await call(bola, `/share/${t.shareToken}/accept`, { acceptTerms: true });
+    await call(bola, `/transactions/${t.id}/payment`, { outcome: 'SUCCESS' });
+    await call(sam, `/transactions/${t.id}/dispatch`, {});
+    await call(sam, `/transactions/${t.id}/delivery/verify`, { otp: '482913' });
+    return { api, t };
+  }
+
+  it('buyer: sees the exact question and options, and no final acceptance until "Yes"', async () => {
+    const { t } = await deliveredDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, bola);
+
+    expect(
+      await screen.findByText('Is the product you received exactly what you ordered?'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Yes, product received as expected.' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: "No, there's a problem." })).toBeInTheDocument();
+    expect(screen.queryByText(/Final acceptance/, { selector: 'h2' })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Yes, product received as expected.' }));
+    expect(await screen.findByText('Final acceptance', { selector: 'h2' })).toBeInTheDocument();
+    expect(screen.getByText('Inspection answer recorded')).toBeInTheDocument();
+  });
+
+  it('buyer: "No" records the problem, keeps the payment held and offers no acceptance', async () => {
+    const { t } = await deliveredDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, bola);
+    await user.click(await screen.findByRole('button', { name: "No, there's a problem." }));
+    expect(await screen.findByText(/payment stays held/i)).toBeInTheDocument();
+    expect(screen.queryByText('Final acceptance', { selector: 'h2' })).not.toBeInTheDocument();
+  });
+
+  it('buyer: the confirmation box gates final acceptance, then a completion receipt shows', async () => {
+    const { api, t } = await deliveredDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, bola);
+    await user.click(
+      await screen.findByRole('button', { name: 'Yes, product received as expected.' }),
+    );
+
+    const submit = await screen.findByRole('button', {
+      name: 'Accept and release simulated payment',
+    });
+    expect(submit).toBeDisabled();
+    await user.click(
+      screen.getByLabelText(
+        'I confirm I received the product as described and I agree to release the simulated payment to the seller.',
+      ),
+    );
+    expect(submit).toBeEnabled();
+    await user.click(submit);
+
+    expect(await screen.findByText('Completed', { selector: 'h2' })).toBeInTheDocument();
+    expect(screen.getByText(/simulated payment was released/i)).toBeInTheDocument();
+    const req = api.requests.find((r) => r.path.endsWith('/final-acceptance'));
+    expect(req?.body).toEqual({ confirm: true });
+    expect(req?.headers['Idempotency-Key']).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('seller: waits for the buyer, with no inspection or acceptance controls', async () => {
+    const { t } = await deliveredDeal();
+    renderAs(`/app/transactions/${t.id}`, sam);
+    expect(await screen.findByText(/buyer now inspects the product/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Yes, product received/ })).not.toBeInTheDocument();
+    expect(screen.queryByText('Final acceptance', { selector: 'h2' })).not.toBeInTheDocument();
+  });
+
+  it('buyer: uploads a photo through a signed URL and can open it', async () => {
+    const { api, t } = await deliveredDeal();
+    const user = userEvent.setup();
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    renderAs(`/app/transactions/${t.id}`, bola);
+    await user.click(
+      await screen.findByRole('button', { name: 'Yes, product received as expected.' }),
+    );
+
+    const file = new File(['x'.repeat(2048)], 'front.jpg', { type: 'image/jpeg' });
+    await user.upload(await screen.findByLabelText('Add a photo or video'), file);
+    expect(await screen.findByText(/front\.jpg/)).toBeInTheDocument();
+    expect(api.requests.find((r) => r.path.endsWith('/evidence'))?.body).toMatchObject({
+      context: 'INSPECTION',
+      fileName: 'front.jpg',
+      mimeType: 'image/jpeg',
+      sizeBytes: 2048,
+    });
+    expect(
+      api.fetchMock.mock.calls.some(
+        ([u, init]) =>
+          String(u).startsWith('https://storage.test/upload/') && init?.method === 'PUT',
+      ),
+    ).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'View front.jpg' }));
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledWith(
+        expect.stringContaining('https://storage.test/view/'),
+        '_blank',
+        'noopener,noreferrer',
+      );
+    });
+    open.mockRestore();
+  });
+
+  it('buyer: an unsupported or oversized file is refused before anything is sent', async () => {
+    const { api, t } = await deliveredDeal();
+    const user = userEvent.setup({ applyAccept: false });
+    renderAs(`/app/transactions/${t.id}`, bola);
+    await user.click(
+      await screen.findByRole('button', { name: 'Yes, product received as expected.' }),
+    );
+    const input = await screen.findByLabelText('Add a photo or video');
+
+    await user.upload(input, new File(['%PDF'], 'doc.pdf', { type: 'application/pdf' }));
+    expect(await screen.findByText(/Use a JPEG, PNG, WebP or HEIC photo/)).toBeInTheDocument();
+
+    const big = new File(['x'], 'big.jpg', { type: 'image/jpeg' });
+    Object.defineProperty(big, 'size', { value: 10 * 1024 * 1024 + 1 });
+    await user.upload(input, big);
+    expect(await screen.findByText('Photos must be 10 MB or smaller.')).toBeInTheDocument();
+    expect(api.requests.some((r) => r.path.endsWith('/evidence'))).toBe(false);
   });
 });

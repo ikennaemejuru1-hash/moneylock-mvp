@@ -7,6 +7,7 @@ import {
   type DataLayer,
   type Profile,
 } from '../src/data/dataLayer.js';
+import { FakeStorage } from './fakeStorage.js';
 import { createTestDb } from './pg.js';
 
 /**
@@ -38,6 +39,7 @@ function pgRpcClient(db: PGlite): SupabaseClient {
 
 export interface PgDataLayer {
   data: DataLayer;
+  storage: FakeStorage;
   db: PGlite;
   addUser(name: string): Promise<{ id: string; token: string }>;
 }
@@ -50,9 +52,12 @@ export async function createPgDataLayer(): Promise<PgDataLayer> {
   const db = await createTestDb();
   const tokens = new Map<string, AuthUser>();
   const real = createSupabaseDataLayer(pgRpcClient(db));
+  // The database is real; only Supabase Storage (an HTTP service) is replaced.
+  const storage = new FakeStorage();
 
   const data: DataLayer = {
     ...real,
+    ...storage.methods(),
     verifyAccessToken: (token: string) => Promise.resolve(tokens.get(token) ?? null),
     async getProfile(userId: string): Promise<Profile | null> {
       const r = await db.query<{
@@ -78,6 +83,7 @@ export async function createPgDataLayer(): Promise<PgDataLayer> {
 
   return {
     data,
+    storage,
     db,
     async addUser(name) {
       const id = randomUUID();

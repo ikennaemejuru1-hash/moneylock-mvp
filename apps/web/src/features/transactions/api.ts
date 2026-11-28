@@ -3,11 +3,16 @@ import {
   courierVerifyResponseSchema,
   courierViewSchema,
   declineResponseSchema,
+  evidenceItemSchema,
+  evidenceUploadSchema,
+  evidenceViewSchema,
   deliveryOtpResponseSchema,
   sharePreviewSchema,
   transactionDetailSchema,
   transactionListSchema,
   type CreateTransactionBody,
+  type EvidenceRequestBody,
+  type InspectionResult,
   type PartyRole,
   type PaymentOutcome,
   type TxnStatus,
@@ -103,6 +108,45 @@ export const transactionsApi = {
     apiRequest(`/transactions/${encodeURIComponent(id)}/courier-link`, {
       method: 'DELETE',
       schema: transactionDetailSchema,
+      accessToken,
+    }),
+
+  inspect: (accessToken: string, id: string, result: InspectionResult) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/inspection`, {
+      method: 'POST',
+      body: { result },
+      schema: transactionDetailSchema,
+      accessToken,
+    }),
+
+  finalAcceptance: (accessToken: string, id: string, idempotencyKey: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/final-acceptance`, {
+      method: 'POST',
+      body: { confirm: true },
+      schema: transactionDetailSchema,
+      accessToken,
+      idempotencyKey,
+    }),
+
+  requestEvidenceUpload: (accessToken: string, id: string, body: EvidenceRequestBody) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/evidence`, {
+      method: 'POST',
+      body,
+      schema: evidenceUploadSchema,
+      accessToken,
+    }),
+
+  completeEvidence: (accessToken: string, evidenceId: string) =>
+    apiRequest(`/evidence/${encodeURIComponent(evidenceId)}/complete`, {
+      method: 'POST',
+      body: {},
+      schema: evidenceItemSchema,
+      accessToken,
+    }),
+
+  evidenceViewUrl: (accessToken: string, evidenceId: string) =>
+    apiRequest(`/evidence/${encodeURIComponent(evidenceId)}/url`, {
+      schema: evidenceViewSchema,
       accessToken,
     }),
 

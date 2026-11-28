@@ -1,5 +1,6 @@
 import type {
   DeliveryMethod,
+  InspectionResult,
   PartyRole,
   PaymentOutcome,
   SharePreview,
@@ -38,6 +39,7 @@ export interface TransactionSummaryRecord {
   buyerId: string | null;
   sellerName: string | null;
   buyerName: string | null;
+  inspectionResult: InspectionResult | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -91,6 +93,33 @@ export interface VerifyOtpResult {
   attemptsRemaining: number;
 }
 
+export interface EvidenceRecord {
+  id: string;
+  context: 'INSPECTION' | 'DISPUTE';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  uploaderRole: PartyRole | null;
+  createdAt: string;
+}
+
+export interface NewEvidenceInput {
+  evidenceId: string;
+  context: 'INSPECTION' | 'DISPUTE';
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  storagePath: string;
+}
+
+export interface EvidenceAccess {
+  id: string;
+  transactionId: string;
+  storagePath: string;
+  mimeType: string;
+  sizeBytes: number;
+}
+
 export interface TransactionRecord extends TransactionSummaryRecord {
   description: string;
   deliveryMethod: DeliveryMethod;
@@ -104,6 +133,9 @@ export interface TransactionRecord extends TransactionSummaryRecord {
   paidAt: string | null;
   dispatchedAt: string | null;
   deliveredAt: string | null;
+  inspectedAt: string | null;
+  completedAt: string | null;
+  evidence: EvidenceRecord[];
   cancelledAt: string | null;
   deliveryCode: DeliveryCodeRecord | null;
   courierLink: { expiresAt: string } | null;
@@ -193,6 +225,37 @@ export interface DataLayer {
   revokeCourierLink(txnId: string, actorId: string): Promise<TransactionRecord>;
   getCourierView(tokenHash: string): Promise<{ title: string; buyerFirstName: string }>;
 
+  /** Buyer answers the inspection question while DELIVERED. No status change. */
+  recordInspection(
+    txnId: string,
+    actorId: string,
+    result: InspectionResult,
+  ): Promise<TransactionRecord>;
+  /** DELIVERED to COMPLETED and payment SECURED to RELEASED, atomically. Buyer only. */
+  finalAcceptance(txnId: string, actorId: string): Promise<TransactionRecord>;
+
+  /** Registers a pending upload row. Does not touch Storage. */
+  registerEvidence(txnId: string, actorId: string, input: NewEvidenceInput): Promise<void>;
+  /** Uploader (COMPLETE) or party/admin (VIEW) lookup. Throws NOT_FOUND for anyone else. */
+  getEvidenceAccess(
+    evidenceId: string,
+    actorId: string,
+    purpose: 'COMPLETE' | 'VIEW',
+  ): Promise<EvidenceAccess>;
+  /** Marks the file AVAILABLE (ok) or REJECTED, and returns it. */
+  markEvidenceAvailable(
+    evidenceId: string,
+    actorId: string,
+    ok: boolean,
+  ): Promise<EvidenceRecord & { status: 'AVAILABLE' | 'REJECTED' }>;
+
+  /** Private-bucket Storage operations. Paths are `{transaction_id}/{evidence_id}.{ext}`. */
+  createEvidenceUploadUrl(storagePath: string): Promise<string>;
+  /** Size and content type of the stored object, or null if nothing was uploaded. */
+  statEvidenceObject(storagePath: string): Promise<{ sizeBytes: number; mimeType: string } | null>;
+  removeEvidenceObject(storagePath: string): Promise<void>;
+  createEvidenceViewUrl(storagePath: string, expiresInSeconds: number): Promise<string>;
+
   claimIdempotencyKey(
     userId: string,
     key: string,
@@ -229,6 +292,7 @@ function mapSummary(r: Json): TransactionSummaryRecord {
     buyerId: (r.buyer_id as string | null) ?? null,
     sellerName: (r.seller_name as string | null) ?? null,
     buyerName: (r.buyer_name as string | null) ?? null,
+    inspectionResult: (r.inspection_result as InspectionResult | null) ?? null,
     createdAt: r.created_at as string,
     updatedAt: r.updated_at as string,
   };
@@ -253,6 +317,9 @@ function mapTransaction(r: Json): TransactionRecord {
     paidAt: str(r.paid_at),
     dispatchedAt: str(r.dispatched_at),
     deliveredAt: str(r.delivered_at),
+    inspectedAt: str(r.inspected_at),
+    completedAt: str(r.completed_at),
+    evidence: ((r.evidence as Json[] | null) ?? []).map(mapEvidence),
     cancelledAt: str(r.cancelled_at),
     deliveryCode: code
       ? {
@@ -283,6 +350,18 @@ function mapTransaction(r: Json): TransactionRecord {
   };
 }
 
+function mapEvidence(e: Json): EvidenceRecord {
+  return {
+    id: e.id as string,
+    context: e.context as EvidenceRecord['context'],
+    fileName: e.file_name as string,
+    mimeType: e.mime_type as string,
+    sizeBytes: Number(e.size_bytes),
+    uploaderRole: (e.uploader_role as PartyRole | null) ?? null,
+    createdAt: e.created_at as string,
+  };
+}
+
 function mapOtpCheck(r: Json): OtpCheck {
   return {
     txnId: r.txn_id as string,
@@ -293,6 +372,9 @@ function mapOtpCheck(r: Json): OtpCheck {
     locked: Boolean(r.locked),
   };
 }
+
+/** The private Storage bucket created by migration 7. */
+export const EVIDENCE_BUCKET = 'evidence';
 
 export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
   /** Calls a workflow SQL function. Known 'ML:<CODE>' failures become AppErrors. */
@@ -477,6 +559,87 @@ export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
       return mapTransaction(
         await rpc<Json>('fn_revoke_courier_link', { p_txn: txnId, p_actor: actorId }),
       );
+    },
+
+    async recordInspection(txnId, actorId, result) {
+      return mapTransaction(
+        await rpc<Json>('fn_record_inspection', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_result: result,
+        }),
+      );
+    },
+
+    async finalAcceptance(txnId, actorId) {
+      return mapTransaction(
+        await rpc<Json>('fn_final_acceptance', { p_txn: txnId, p_actor: actorId }),
+      );
+    },
+
+    async registerEvidence(txnId, actorId, input) {
+      await rpc('fn_register_evidence', {
+        p_txn: txnId,
+        p_actor: actorId,
+        p_evidence_id: input.evidenceId,
+        p_context: input.context,
+        p_file_name: input.fileName,
+        p_mime_type: input.mimeType,
+        p_size_bytes: input.sizeBytes,
+        p_storage_path: input.storagePath,
+      });
+    },
+
+    async getEvidenceAccess(evidenceId, actorId, purpose) {
+      const r = await rpc<Json>('fn_get_evidence_access', {
+        p_evidence: evidenceId,
+        p_actor: actorId,
+        p_purpose: purpose,
+      });
+      return {
+        id: r.id as string,
+        transactionId: r.transaction_id as string,
+        storagePath: r.storage_path as string,
+        mimeType: r.mime_type as string,
+        sizeBytes: Number(r.size_bytes),
+      };
+    },
+
+    async markEvidenceAvailable(evidenceId, actorId, ok) {
+      const r = await rpc<Json>('fn_mark_evidence_available', {
+        p_evidence: evidenceId,
+        p_actor: actorId,
+        p_ok: ok,
+      });
+      return { ...mapEvidence(r), status: r.status as 'AVAILABLE' | 'REJECTED' };
+    },
+
+    async createEvidenceUploadUrl(storagePath) {
+      const { data, error } = await client.storage
+        .from(EVIDENCE_BUCKET)
+        .createSignedUploadUrl(storagePath);
+      if (error) throw new Error(`Could not create an upload URL: ${error.message}`);
+      return data.signedUrl;
+    },
+
+    async statEvidenceObject(storagePath) {
+      const { data, error } = await client.storage.from(EVIDENCE_BUCKET).info(storagePath);
+      // A missing object is the normal "upload did not happen" case.
+      if (error || !data) return null;
+      return { sizeBytes: Number(data.size ?? 0), mimeType: data.contentType ?? '' };
+    },
+
+    async removeEvidenceObject(storagePath) {
+      const { error } = await client.storage.from(EVIDENCE_BUCKET).remove([storagePath]);
+      if (error) throw new Error(`Could not remove the object: ${error.message}`);
+    },
+
+    async createEvidenceViewUrl(storagePath, expiresInSeconds) {
+      const { data, error } = await client.storage
+        .from(EVIDENCE_BUCKET)
+        .createSignedUrl(storagePath, expiresInSeconds);
+      if (error) throw new Error(`Could not create a view URL: ${error.message}`);
+      return data.signedUrl;
     },
 
     async getCourierView(tokenHash) {

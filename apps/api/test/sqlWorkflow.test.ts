@@ -501,3 +501,223 @@ describe('delivery OTP functions (phase 4)', () => {
     }
   });
 });
+
+describe('inspection, final acceptance and evidence functions (phase 5)', () => {
+  async function delivered() {
+    const t = await createTxn();
+    await sql(`select public.fn_accept_transaction($1, $2)`, [t.token, buyer]);
+    await sql(`select public.fn_simulate_payment($1, $2, 'SUCCESS', $3)`, [
+      t.id,
+      buyer,
+      `SIM-${t.token}`,
+    ]);
+    await sql(`select public.fn_mark_dispatched($1, $2, null, null, 'ct')`, [t.id, seller]);
+    const o = await sql<{ r: { issued_at: string } }>(
+      `select public.fn_get_otp_for_check($1, $2, 'SELLER') as r`,
+      [t.id, seller],
+    );
+    await sql(`select public.fn_verify_delivery_otp($1, $2, null, $3, true)`, [
+      t.id,
+      seller,
+      o[0]!.r.issued_at,
+    ]);
+    return t;
+  }
+
+  async function state(txn: string) {
+    const r = await sql<{ status: string; pay: string | null; released: string | null }>(
+      `select t.status, p.status as pay, p.released_at as released
+         from public.transactions t
+         left join public.simulated_payments p on p.transaction_id = t.id and p.status <> 'FAILED'
+        where t.id = $1`,
+      [txn],
+    );
+    return r[0]!;
+  }
+
+  it('final acceptance completes and releases in one step', async () => {
+    const t = await delivered();
+    await sql(`select public.fn_record_inspection($1, $2, 'AS_EXPECTED')`, [t.id, buyer]);
+    await sql(`select public.fn_final_acceptance($1, $2)`, [t.id, buyer]);
+    const s = await state(t.id);
+    expect(s.status).toBe('COMPLETED');
+    expect(s.pay).toBe('RELEASED');
+    expect(s.released).not.toBeNull();
+    const log = await audit(t.id);
+    expect(log.map((e) => e.action).slice(-3)).toEqual([
+      'DELIVERY_VERIFIED',
+      'INSPECTION_RECORDED',
+      'FINAL_ACCEPTANCE',
+    ]);
+  });
+
+  it('is all or nothing: if the payment cannot be released, the transaction is not completed', async () => {
+    const t = await delivered();
+    await sql(`select public.fn_record_inspection($1, $2, 'AS_EXPECTED')`, [t.id, buyer]);
+    await db.query(
+      `update public.simulated_payments set status = 'REFUNDED' where transaction_id = $1`,
+      [t.id],
+    );
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, buyer])).rejects.toThrow(
+      /ML:INVALID_TRANSITION/,
+    );
+    expect((await state(t.id)).status).toBe('DELIVERED');
+  });
+
+  it('refuses with the right code for each unmet condition', async () => {
+    const t = await delivered();
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, buyer])).rejects.toThrow(
+      /ML:INSPECTION_REQUIRED/,
+    );
+    await sql(`select public.fn_record_inspection($1, $2, 'PROBLEM_REPORTED')`, [t.id, buyer]);
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, buyer])).rejects.toThrow(
+      /ML:INSPECTION_REQUIRED/,
+    );
+    await sql(`select public.fn_record_inspection($1, $2, 'AS_EXPECTED')`, [t.id, buyer]);
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, seller])).rejects.toThrow(
+      /ML:FORBIDDEN/,
+    );
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, other])).rejects.toThrow(
+      /ML:NOT_FOUND/,
+    );
+    await expect(sql(`select public.fn_final_acceptance($1, null)`, [t.id])).rejects.toThrow(
+      /ML:NOT_FOUND/,
+    );
+    await db.query(
+      `insert into public.disputes (reference, transaction_id, raised_by, raised_by_role, category, description)
+       values ('DSP-1', $1, $2, 'BUYER', 'OTHER', 'twenty characters of text')`,
+      [t.id, buyer],
+    );
+    await expect(sql(`select public.fn_final_acceptance($1, $2)`, [t.id, buyer])).rejects.toThrow(
+      /ML:ACTIVE_DISPUTE/,
+    );
+    expect((await state(t.id)).status).toBe('DELIVERED');
+  });
+
+  it('mutating functions lock the row and are service_role only', async () => {
+    const rows = await sql<{ proname: string; prosrc: string }>(
+      `select proname, prosrc from pg_proc
+        where pronamespace = 'public'::regnamespace
+          and proname in ('fn_record_inspection','fn_final_acceptance','fn_register_evidence')`,
+    );
+    expect(rows).toHaveLength(3);
+    for (const r of rows) expect(r.prosrc, r.proname).toMatch(/for update/i);
+    const t = await delivered();
+    for (const role of ['anon', 'authenticated']) {
+      await db.exec(`set role ${role}`);
+      try {
+        await expect(
+          db.query(`select public.fn_final_acceptance('${t.id}', '${buyer}')`),
+        ).rejects.toThrow(/permission denied/i);
+        await expect(
+          db.query(`select public.fn_get_evidence_access('${t.id}', '${buyer}', 'VIEW')`),
+        ).rejects.toThrow(/permission denied/i);
+      } finally {
+        await db.exec('reset role');
+      }
+    }
+  });
+
+  async function register(
+    txn: string,
+    actor: string,
+    id: string,
+    mime = 'image/jpeg',
+    size = 1000,
+  ) {
+    return sql(
+      `select public.fn_register_evidence($1, $2, $3, 'INSPECTION', 'a.jpg', $4, $5, $6)`,
+      [txn, actor, id, mime, size, `${txn}/${id}.jpg`],
+    );
+  }
+
+  it('evidence: database enforces type, size and count even if the API is bypassed', async () => {
+    const t = await delivered();
+    await expect(register(t.id, buyer, randomUUID(), 'application/pdf')).rejects.toThrow(
+      /ML:VALIDATION_FAILED/,
+    );
+    await expect(
+      register(t.id, buyer, randomUUID(), 'image/jpeg', 10 * 1024 * 1024 + 1),
+    ).rejects.toThrow(/ML:VALIDATION_FAILED/);
+    await expect(
+      register(t.id, buyer, randomUUID(), 'video/mp4', 50 * 1024 * 1024 + 1),
+    ).rejects.toThrow(/ML:VALIDATION_FAILED/);
+    await expect(register(t.id, seller, randomUUID())).rejects.toThrow(/ML:FORBIDDEN/);
+    await expect(register(t.id, other, randomUUID())).rejects.toThrow(/ML:NOT_FOUND/);
+    for (let i = 0; i < 10; i += 1) await register(t.id, buyer, randomUUID());
+    await expect(register(t.id, buyer, randomUUID())).rejects.toThrow(/ML:EVIDENCE_LIMIT/);
+  });
+
+  it('evidence: abandoned pending uploads older than a day stop counting', async () => {
+    const t = await delivered();
+    for (let i = 0; i < 10; i += 1) await register(t.id, buyer, randomUUID());
+    await db.query(
+      `update public.evidence_files set created_at = now() - interval '25 hours' where transaction_id = $1`,
+      [t.id],
+    );
+    await expect(register(t.id, buyer, randomUUID())).resolves.toBeDefined();
+  });
+
+  it('evidence: only parties see a file; an admin view is logged with ADMIN visibility', async () => {
+    const t = await delivered();
+    const id = randomUUID();
+    await register(t.id, buyer, id);
+    await expect(
+      sql(`select public.fn_get_evidence_access($1, $2, 'VIEW')`, [id, buyer]),
+    ).rejects.toThrow(/ML:NOT_FOUND/); // still pending
+    await sql(`select public.fn_mark_evidence_available($1, $2, true)`, [id, buyer]);
+    await sql(`select public.fn_get_evidence_access($1, $2, 'VIEW')`, [id, seller]);
+    await expect(
+      sql(`select public.fn_get_evidence_access($1, $2, 'VIEW')`, [id, other]),
+    ).rejects.toThrow(/ML:NOT_FOUND/);
+
+    const admin = randomUUID();
+    await signUp(admin, 'Ada Admin');
+    await db.query(`update public.profiles set role = 'admin' where id = $1`, [admin]);
+    await sql(`select public.fn_get_evidence_access($1, $2, 'VIEW')`, [id, admin]);
+    const rows = await sql<{ visibility: string; actor_type: string }>(
+      `select visibility, actor_type from public.audit_log where transaction_id = $1 and action = 'EVIDENCE_VIEWED'`,
+      [t.id],
+    );
+    expect(rows).toEqual([{ visibility: 'ADMIN', actor_type: 'ADMIN' }]);
+    const view = await sql<{ r: { timeline: { action: string }[]; evidence: { id: string }[] } }>(
+      `select public.fn_get_transaction($1, $2) as r`,
+      [t.id, buyer],
+    );
+    expect(view[0]!.r.timeline.map((e) => e.action)).not.toContain('EVIDENCE_VIEWED');
+    expect(view[0]!.r.evidence.map((e) => e.id)).toEqual([id]);
+  });
+});
+
+describe('evidence bucket (phase 5.1)', () => {
+  it('is private with a 50 MB cap and an allow-list of image and video types', async () => {
+    const rows = await sql<{
+      public: boolean;
+      file_size_limit: string;
+      allowed_mime_types: string[];
+    }>(
+      `select public, file_size_limit, allowed_mime_types from storage.buckets where id = 'evidence'`,
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.public).toBe(false);
+    expect(Number(rows[0]!.file_size_limit)).toBe(50 * 1024 * 1024);
+    expect([...rows[0]!.allowed_mime_types].sort()).toEqual(
+      [
+        'image/heic',
+        'image/jpeg',
+        'image/png',
+        'image/webp',
+        'video/mp4',
+        'video/quicktime',
+        'video/webm',
+      ].sort(),
+    );
+  });
+
+  it('has no policies that let anon or authenticated touch objects', async () => {
+    const rows = await sql<{ policyname: string }>(
+      `select policyname from pg_policies where schemaname = 'storage'`,
+    );
+    expect(rows).toEqual([]);
+  });
+});

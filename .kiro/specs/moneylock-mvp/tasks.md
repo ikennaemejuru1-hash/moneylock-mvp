@@ -49,11 +49,11 @@ Requirement numbers refer to `requirements.md`.
 - [x] 4.5 Tests: **OTP verification moves to `DELIVERED` only (payment stays `SECURED`, no inspection, no completion)**; wrong code counts; lock at 5; expired; reissue invalidates old; courier link scope and expiry; OTP never in logs
 
 ## Phase 5: Inspection, final acceptance, inspection evidence (Req 10, 11, 13)
-- [ ] 5.1 Storage migration: private `evidence` bucket with size and MIME limits
-- [ ] 5.2 SQL: `fn_record_inspection`, `fn_final_acceptance`, `fn_register_evidence`, `fn_mark_evidence_available`
-- [ ] 5.3 API: inspection, final acceptance, evidence upload URL / complete / view URL
-- [ ] 5.4 Web: inspection question with the two exact options, optional uploads, final acceptance confirmation, completion receipt
-- [ ] 5.5 Tests: final acceptance blocked before delivery, without `AS_EXPECTED`, by non-buyer; atomic `COMPLETED` + `RELEASED`; evidence type/size/count limits; non-party cannot get URLs
+- [x] 5.1 Storage migration: private `evidence` bucket with size and MIME limits
+- [x] 5.2 SQL: `fn_record_inspection`, `fn_final_acceptance`, `fn_register_evidence`, `fn_mark_evidence_available`
+- [x] 5.3 API: inspection, final acceptance, evidence upload URL / complete / view URL
+- [x] 5.4 Web: inspection question with the two exact options, optional uploads, final acceptance confirmation, completion receipt
+- [x] 5.5 Tests: final acceptance blocked before delivery, without `AS_EXPECTED`, by non-buyer; atomic `COMPLETED` + `RELEASED`; evidence type/size/count limits; non-party cannot get URLs
 
 ## Phase 6: Disputes (Req 12, 13)
 - [ ] 6.1 Shared: dispute state machine + tests

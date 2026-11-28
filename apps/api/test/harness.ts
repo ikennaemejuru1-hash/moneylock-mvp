@@ -5,6 +5,7 @@ import { createApp } from '../src/app.js';
 import { loadEnv } from '../src/config/env.js';
 import type { DataLayer } from '../src/data/dataLayer.js';
 import { FakeDataLayer } from './fakeDataLayer.js';
+import type { FakeStorage } from './fakeStorage.js';
 import { testEnvSource } from './helpers.js';
 import { createPgDataLayer } from './pgDataLayer.js';
 
@@ -23,6 +24,10 @@ export interface Harness {
   ageIdempotencyKeys(hours: number): Promise<void>;
   /** Makes the delivery code or courier link of a transaction look expired. */
   expire(txnId: string, what: 'otp' | 'courier'): Promise<void>;
+  /** The fake private bucket. `storage.upload(url, size, mime)` plays the browser. */
+  storage: FakeStorage;
+  /** Makes a user an admin (profiles.role). */
+  makeAdmin(userId: string): Promise<void>;
   /** The stored (encrypted) delivery code, or null. */
   storedOtp(txnId: string): Promise<string | null>;
   close(): Promise<void>;
@@ -47,6 +52,11 @@ export function createFakeHarness(shareLimit = SHARE_LIMIT): Harness {
     name: 'in-memory fake',
     data: fake,
     app: buildApp(fake, shareLimit),
+    storage: fake.storage,
+    makeAdmin(userId) {
+      fake.setRole(userId, 'admin');
+      return Promise.resolve();
+    },
     addUser(name) {
       const id = randomUUID();
       return Promise.resolve({ id, token: fake.addUser(id, { fullName: name }).token });
@@ -68,6 +78,11 @@ export async function createPgHarness(shareLimit = SHARE_LIMIT): Promise<Harness
     name: 'SQL functions (pglite)',
     data: pg.data,
     app: buildApp(pg.data, shareLimit),
+    storage: pg.storage,
+    async makeAdmin(userId) {
+      // Role changes are owner-only (guard trigger), which is what the test db session is.
+      await pg.db.query(`update public.profiles set role = 'admin' where id = $1`, [userId]);
+    },
     addUser: (name) => pg.addUser(name),
     async ageIdempotencyKeys(hours) {
       await pg.db.query(

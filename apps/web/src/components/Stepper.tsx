@@ -2,8 +2,8 @@ import { STEPPER_STEPS, stepsCompleted, type TxnStatus } from '@moneylock/shared
 import { Check } from 'lucide-react';
 
 /** Agreed, Paid, Dispatched, Delivered, Inspected, Completed. */
-export function Stepper({ status }: { status: TxnStatus }) {
-  const done = stepsCompleted(status);
+export function Stepper({ status, inspected = false }: { status: TxnStatus; inspected?: boolean }) {
+  const done = stepsCompleted(status, inspected);
   const cancelled = status === 'CANCELLED';
   return (
     <ol aria-label="Transaction progress" className="grid grid-cols-3 gap-3 sm:grid-cols-6">

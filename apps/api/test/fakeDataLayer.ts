@@ -1,8 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { SharePreview, TxnStatus, PartyRole } from '@moneylock/shared';
+import type { InspectionResult, SharePreview, TxnStatus, PartyRole } from '@moneylock/shared';
 import type {
   AuthUser,
   DataLayer,
+  EvidenceAccess,
+  EvidenceRecord,
+  NewEvidenceInput,
   IdempotencyClaim,
   ListTransactionsInput,
   ListTransactionsResult,
@@ -17,6 +20,7 @@ import type {
   VerifyOtpResult,
 } from '../src/data/dataLayer.js';
 import { workflowError } from '../src/data/workflowErrors.js';
+import { FakeStorage } from './fakeStorage.js';
 
 export interface FakeUser {
   token: string;
@@ -45,9 +49,19 @@ interface StoredTxn {
   paidAt: string | null;
   dispatchedAt: string | null;
   deliveredAt: string | null;
+  inspectionResult: InspectionResult | null;
+  inspectedAt: string | null;
+  completedAt: string | null;
   cancelledAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+interface StoredEvidence extends NewEvidenceInput {
+  transactionId: string;
+  uploaderId: string;
+  status: 'PENDING_UPLOAD' | 'AVAILABLE' | 'REJECTED';
+  createdAt: string;
 }
 
 interface StoredOtp {
@@ -94,6 +108,8 @@ export class FakeDataLayer implements DataLayer {
   private readonly txns = new Map<string, StoredTxn>();
   private readonly payments = new Map<string, (PaymentRecord & { id: string })[]>();
   private readonly audit: StoredAudit[] = [];
+  readonly storage = new FakeStorage();
+  private readonly evidence: StoredEvidence[] = [];
   private readonly otps = new Map<string, StoredOtp>();
   private readonly links: StoredLink[] = [];
   private readonly idempotency = new Map<string, StoredIdempotency>();
@@ -179,8 +195,21 @@ export class FakeDataLayer implements DataLayer {
       buyerId: t.buyerId,
       sellerName: this.nameOf(t.sellerId),
       buyerName: this.nameOf(t.buyerId),
+      inspectionResult: t.inspectionResult,
       createdAt: t.createdAt,
       updatedAt: t.updatedAt,
+    };
+  }
+
+  private evidenceRecord(t: StoredTxn, e: StoredEvidence): EvidenceRecord {
+    return {
+      id: e.evidenceId,
+      context: e.context,
+      fileName: e.fileName,
+      mimeType: e.mimeType,
+      sizeBytes: e.sizeBytes,
+      uploaderRole: this.partyOf(t, e.uploaderId),
+      createdAt: e.createdAt,
     };
   }
 
@@ -227,6 +256,11 @@ export class FakeDataLayer implements DataLayer {
       paidAt: t.paidAt,
       dispatchedAt: t.dispatchedAt,
       deliveredAt: t.deliveredAt,
+      inspectedAt: t.inspectedAt,
+      completedAt: t.completedAt,
+      evidence: this.evidence
+        .filter((e) => e.transactionId === t.id && e.status === 'AVAILABLE')
+        .map((e) => this.evidenceRecord(t, e)),
       cancelledAt: t.cancelledAt,
       deliveryCode: this.codeState(t),
       courierLink: this.linkState(t, actorId),
@@ -278,6 +312,9 @@ export class FakeDataLayer implements DataLayer {
       paidAt: null,
       dispatchedAt: null,
       deliveredAt: null,
+      inspectionResult: null,
+      inspectedAt: null,
+      completedAt: null,
       cancelledAt: null,
       createdAt: at,
       updatedAt: at,
@@ -552,6 +589,153 @@ export class FakeDataLayer implements DataLayer {
     });
   }
 
+  recordInspection(
+    txnId: string,
+    actorId: string,
+    result: InspectionResult,
+  ): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
+      t.inspectionResult = result;
+      t.inspectedAt = t.updatedAt = this.now();
+      this.audit.push({
+        transactionId: t.id,
+        actorId,
+        visibility: 'PARTIES',
+        action: 'INSPECTION_RECORDED',
+        fromStatus: 'DELIVERED',
+        toStatus: 'DELIVERED',
+        actorPartyRole: 'BUYER',
+        createdAt: t.inspectedAt,
+      });
+      return this.view(t, actorId);
+    });
+  }
+
+  finalAcceptance(txnId: string, actorId: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
+      if (t.inspectionResult !== 'AS_EXPECTED') throw workflowError('INSPECTION_REQUIRED');
+      const pay = (this.payments.get(t.id) ?? []).find((p) => p.status === 'SECURED');
+      if (!pay) throw workflowError('INVALID_TRANSITION');
+      pay.status = 'RELEASED';
+      t.status = 'COMPLETED';
+      t.completedAt = t.updatedAt = this.now();
+      this.log(t, actorId, 'BUYER', 'FINAL_ACCEPTANCE', 'DELIVERED', 'COMPLETED');
+      return this.view(t, actorId);
+    });
+  }
+
+  registerEvidence(txnId: string, actorId: string, input: NewEvidenceInput): Promise<void> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      const images = ['image/jpeg', 'image/png', 'image/webp', 'image/heic'];
+      const videos = ['video/mp4', 'video/quicktime', 'video/webm'];
+      const max = images.includes(input.mimeType)
+        ? 10 * 1024 * 1024
+        : videos.includes(input.mimeType)
+          ? 50 * 1024 * 1024
+          : 0;
+      if (
+        max === 0 ||
+        input.sizeBytes < 1 ||
+        input.sizeBytes > max ||
+        input.fileName.length < 1 ||
+        input.fileName.length > 200
+      ) {
+        throw workflowError('VALIDATION_FAILED');
+      }
+      if (input.context !== 'INSPECTION') throw workflowError('BAD_REQUEST');
+      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
+      const counted = this.evidence.filter(
+        (e) =>
+          e.transactionId === t.id &&
+          e.context === 'INSPECTION' &&
+          (e.status === 'AVAILABLE' || e.status === 'PENDING_UPLOAD'),
+      );
+      if (counted.length >= 10) throw workflowError('EVIDENCE_LIMIT');
+      this.evidence.push({
+        ...input,
+        transactionId: t.id,
+        uploaderId: actorId,
+        status: 'PENDING_UPLOAD',
+        createdAt: this.now(),
+      });
+    });
+  }
+
+  getEvidenceAccess(
+    evidenceId: string,
+    actorId: string,
+    purpose: 'COMPLETE' | 'VIEW',
+  ): Promise<EvidenceAccess> {
+    return this.run(() => {
+      const e = this.evidence.find((x) => x.evidenceId === evidenceId);
+      const t = e ? this.txns.get(e.transactionId) : undefined;
+      if (!e || !t) throw workflowError('NOT_FOUND');
+      const party = this.partyOf(t, actorId) !== null;
+      const admin = [...this.users.values()].some(
+        (u) => u.user.id === actorId && u.profile.role === 'admin',
+      );
+      if (purpose === 'COMPLETE') {
+        if (!party) throw workflowError('NOT_FOUND');
+        if (e.uploaderId !== actorId) throw workflowError('FORBIDDEN');
+        if (e.status !== 'PENDING_UPLOAD') throw workflowError('INVALID_TRANSITION');
+      } else {
+        if (!party && !admin) throw workflowError('NOT_FOUND');
+        if (e.status !== 'AVAILABLE') throw workflowError('NOT_FOUND');
+        if (!party) {
+          this.audit.push({
+            transactionId: t.id,
+            actorId,
+            visibility: 'ADMIN',
+            action: 'EVIDENCE_VIEWED',
+            fromStatus: null,
+            toStatus: null,
+            actorPartyRole: null,
+            createdAt: this.now(),
+          });
+        }
+      }
+      return {
+        id: e.evidenceId,
+        transactionId: t.id,
+        storagePath: e.storagePath,
+        mimeType: e.mimeType,
+        sizeBytes: e.sizeBytes,
+      };
+    });
+  }
+
+  markEvidenceAvailable(
+    evidenceId: string,
+    actorId: string,
+    ok: boolean,
+  ): Promise<EvidenceRecord & { status: 'AVAILABLE' | 'REJECTED' }> {
+    return this.run(() => {
+      const e = this.evidence.find((x) => x.evidenceId === evidenceId);
+      const t = e ? this.txns.get(e.transactionId) : undefined;
+      if (!e || !t || this.partyOf(t, actorId) === null) throw workflowError('NOT_FOUND');
+      if (e.uploaderId !== actorId) throw workflowError('FORBIDDEN');
+      if (e.status !== 'PENDING_UPLOAD') throw workflowError('INVALID_TRANSITION');
+      e.status = ok ? 'AVAILABLE' : 'REJECTED';
+      if (ok) this.log(t, actorId, this.partyOf(t, actorId), 'EVIDENCE_ADDED', t.status, t.status);
+      return { ...this.evidenceRecord(t, e), status: e.status };
+    });
+  }
+
+  createEvidenceUploadUrl = (path: string): Promise<string> =>
+    this.storage.methods().createEvidenceUploadUrl(path);
+  statEvidenceObject = (path: string) => this.storage.methods().statEvidenceObject(path);
+  removeEvidenceObject = (path: string) => this.storage.methods().removeEvidenceObject(path);
+  createEvidenceViewUrl = (path: string, expiresInSeconds: number): Promise<string> =>
+    this.storage.methods().createEvidenceViewUrl(path, expiresInSeconds);
+
   reissueOtp(txnId: string, actorId: string, otpCiphertext: string): Promise<TransactionRecord> {
     return this.run(() => {
       const t = this.lock(txnId, actorId);
@@ -689,6 +873,10 @@ export class FakeDataLayer implements DataLayer {
     };
     this.users.set(fake.token, fake);
     return fake;
+  }
+
+  setRole(userId: string, role: 'user' | 'admin'): void {
+    for (const u of this.users.values()) if (u.user.id === userId) u.profile.role = role;
   }
 
   /** A token that verifies but has no profile row. */

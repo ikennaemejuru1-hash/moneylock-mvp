@@ -23,10 +23,14 @@ interface Txn {
   sellerId: string | null;
   status: TxnStatus;
   body: Record<string, unknown>;
-  payments: { reference: string; status: 'FAILED' | 'SECURED'; createdAt: string }[];
+  payments: { reference: string; status: 'FAILED' | 'SECURED' | 'RELEASED'; createdAt: string }[];
+  evidence: TransactionDetail['evidence'];
+  pending: Map<string, { fileName: string; mimeType: string; sizeBytes: number }>;
+  completedAt: string | null;
   carrier: string | null;
   trackingRef: string | null;
   otp: { code: string; issuedAt: string; failed: number } | null;
+  inspection: 'AS_EXPECTED' | 'PROBLEM_REPORTED' | null;
   courierToken: string | null;
   timeline: TransactionDetail['timeline'];
   updatedAt: string;
@@ -56,7 +60,9 @@ export function installFakeApi(users: FakeApiUser[]) {
 
   function detail(t: Txn, userId: string): TransactionDetail {
     const myRole: PartyRole = t.buyerId === userId ? 'BUYER' : 'SELLER';
-    const payment = t.payments.find((p) => p.status === 'SECURED') ?? t.payments.at(-1);
+    const payment =
+      t.payments.find((p) => p.status === 'SECURED' || p.status === 'RELEASED') ??
+      t.payments.at(-1);
     return {
       id: t.id,
       reference: `ML-${t.id.toUpperCase().padEnd(8, 'X').slice(0, 8)}`,
@@ -84,6 +90,10 @@ export function installFakeApi(users: FakeApiUser[]) {
       paidAt: null,
       dispatchedAt: null,
       deliveredAt: null,
+      inspectionResult: t.inspection,
+      inspectedAt: null,
+      completedAt: t.completedAt,
+      evidence: t.evidence,
       deliveryCode: t.otp
         ? {
             issuedAt: t.otp.issuedAt,
@@ -132,8 +142,12 @@ export function installFakeApi(users: FakeApiUser[]) {
     const path = url.pathname.replace(/^\/api\/v1/, '');
     const method = init?.method ?? 'GET';
     const headers = (init?.headers ?? {}) as Record<string, string>;
-    const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined;
+    const body: unknown = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
     requests.push({ method, path: path + url.search, headers, body });
+
+    if (method === 'PUT' && url.hostname === 'storage.test') {
+      return Promise.resolve(json(200, { Key: 'ok' }));
+    }
 
     const bearer = headers.Authorization?.replace('Bearer ', '');
     const user = users.find((u) => u.token === bearer);
@@ -220,9 +234,13 @@ export function installFakeApi(users: FakeApiUser[]) {
         status: 'PENDING_ACCEPTANCE',
         body: b,
         payments: [],
+        evidence: [],
+        pending: new Map(),
+        completedAt: null,
         carrier: null,
         trackingRef: null,
         otp: null,
+        inspection: null,
         courierToken: null,
         timeline: [],
         updatedAt: now(),
@@ -239,6 +257,74 @@ export function installFakeApi(users: FakeApiUser[]) {
         .filter((t) => !status || t.status === status)
         .map((t) => detail(t, u.id));
       return Promise.resolve(json(200, { items, nextCursor: null }));
+    }
+    if ((m = /^\/transactions\/([^/]+)\/(inspection|final-acceptance|evidence)$/.exec(path))) {
+      const t = txns.get(m[1]!);
+      if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
+        return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+      }
+      if (t.buyerId !== u.id) return Promise.resolve(error(403, 'FORBIDDEN', 'Not allowed.'));
+      if (t.status !== 'DELIVERED') {
+        return Promise.resolve(error(409, 'INVALID_TRANSITION', 'Not available.'));
+      }
+      if (m[2] === 'inspection') {
+        t.inspection = (body as { result: 'AS_EXPECTED' | 'PROBLEM_REPORTED' }).result;
+        log(t, 'INSPECTION_RECORDED', 'DELIVERED', 'BUYER');
+        return Promise.resolve(json(200, detail(t, u.id)));
+      }
+      if (m[2] === 'evidence') {
+        const b = body as { fileName: string; mimeType: string; sizeBytes: number };
+        const evidenceId = crypto.randomUUID();
+        t.pending.set(evidenceId, b);
+        return Promise.resolve(
+          json(201, {
+            evidenceId,
+            uploadUrl: `https://storage.test/upload/${t.id}/${evidenceId}`,
+            expiresInSeconds: 7200,
+          }),
+        );
+      }
+      if (t.inspection !== 'AS_EXPECTED') {
+        return Promise.resolve(error(409, 'INSPECTION_REQUIRED', 'Inspection answer needed.'));
+      }
+      const r = transition(
+        t.status,
+        'FINAL_ACCEPT',
+        { role: 'BUYER', isCreator: false },
+        { inspection: t.inspection },
+      );
+      t.status = r.next;
+      for (const p of t.payments) if (p.status === 'SECURED') p.status = 'RELEASED';
+      t.completedAt = now();
+      log(t, 'FINAL_ACCEPTANCE', 'DELIVERED', 'BUYER');
+      return Promise.resolve(json(200, detail(t, u.id)));
+    }
+    if ((m = /^\/evidence\/([^/]+)\/(complete|url)$/.exec(path))) {
+      const all = [...txns.values()];
+      if (m[2] === 'url') {
+        const owner = all.find((x) => x.evidence.some((e) => e.id === m![1]));
+        if (!owner || (owner.buyerId !== u.id && owner.sellerId !== u.id)) {
+          return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+        }
+        return Promise.resolve(
+          json(200, { url: `https://storage.test/view/${m[1]}?token=x`, expiresInSeconds: 300 }),
+        );
+      }
+      const owner = all.find((x) => x.pending.has(m![1]!));
+      const meta = owner?.pending.get(m[1]!);
+      if (!owner || !meta) return Promise.resolve(error(404, 'NOT_FOUND', 'Not found.'));
+      owner.pending.delete(m[1]!);
+      const item = {
+        id: m[1]!,
+        context: 'INSPECTION' as const,
+        fileName: meta.fileName,
+        mimeType: meta.mimeType,
+        sizeBytes: meta.sizeBytes,
+        uploaderRole: 'BUYER' as const,
+        createdAt: now(),
+      };
+      owner.evidence.push(item);
+      return Promise.resolve(json(200, item));
     }
     if (
       (m =
@@ -296,6 +382,7 @@ export function installFakeApi(users: FakeApiUser[]) {
         t.status = r.next;
         t.otp = null;
         t.courierToken = null;
+        t.updatedAt = now();
         log(t, 'DELIVERY_VERIFIED', from, 'SELLER');
         return Promise.resolve(json(200, detail(t, u.id)));
       }
