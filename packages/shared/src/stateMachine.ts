@@ -195,3 +195,107 @@ export const STATUS_LABELS: Record<TxnStatus, string> = {
   REFUNDED: 'Refunded (simulated)',
   CANCELLED: 'Cancelled',
 };
+
+/* Disputes (design 4.1 and 4.3). */
+
+export const DISPUTE_CATEGORIES = [
+  'NOT_RECEIVED',
+  'NOT_AS_DESCRIBED',
+  'DAMAGED',
+  'WRONG_ITEM',
+  'INCOMPLETE',
+  'OTHER',
+] as const;
+export type DisputeCategory = (typeof DISPUTE_CATEGORIES)[number];
+
+export const DISPUTE_CATEGORY_LABELS: Record<DisputeCategory, string> = {
+  NOT_RECEIVED: 'I have not received the item',
+  NOT_AS_DESCRIBED: 'Not as described',
+  DAMAGED: 'Damaged',
+  WRONG_ITEM: 'Wrong item',
+  INCOMPLETE: 'Incomplete order',
+  OTHER: 'Something else',
+};
+
+export const DISPUTE_STATUSES = [
+  'OPEN',
+  'UNDER_REVIEW',
+  'AWAITING_INFORMATION',
+  'RESOLVED',
+] as const;
+export type DisputeStatus = (typeof DISPUTE_STATUSES)[number];
+
+export const DISPUTE_STATUS_LABELS: Record<DisputeStatus, string> = {
+  OPEN: 'Open',
+  UNDER_REVIEW: 'Under review',
+  AWAITING_INFORMATION: 'Awaiting information',
+  RESOLVED: 'Resolved',
+};
+
+export const DISPUTE_OUTCOMES = [
+  'RELEASE_TO_SELLER',
+  'REFUND_TO_BUYER',
+  'RESUME_TRANSACTION',
+] as const;
+export type DisputeOutcome = (typeof DISPUTE_OUTCOMES)[number];
+
+export const DISPUTE_OUTCOME_LABELS: Record<DisputeOutcome, string> = {
+  RELEASE_TO_SELLER: 'Release the simulated payment to the seller',
+  REFUND_TO_BUYER: 'Refund the simulated payment to the buyer',
+  RESUME_TRANSACTION: 'Resume the transaction',
+};
+
+/** Statuses in which each party may raise a dispute (design section 3). */
+export const DISPUTE_RAISE_STATUSES: Record<PartyRole, readonly TxnStatus[]> = {
+  BUYER: ['PAYMENT_SECURED', 'DISPATCHED', 'DELIVERED'],
+  SELLER: ['DISPATCHED', 'DELIVERED'],
+};
+
+export function canRaiseDispute(status: TxnStatus, role: PartyRole | null): boolean {
+  return role !== null && DISPUTE_RAISE_STATUSES[role].includes(status);
+}
+
+/** A dispute that still blocks the transaction. Only RESOLVED is terminal. */
+export function isDisputeActive(status: DisputeStatus): boolean {
+  return status !== 'RESOLVED';
+}
+
+/**
+ * Status changes an admin may make with the status endpoint. RESOLVED is reached only through
+ * the resolve action, which needs an outcome and a summary.
+ */
+const DISPUTE_STATUS_MOVES: Record<DisputeStatus, readonly DisputeStatus[]> = {
+  OPEN: ['UNDER_REVIEW'],
+  UNDER_REVIEW: ['AWAITING_INFORMATION'],
+  AWAITING_INFORMATION: ['UNDER_REVIEW'],
+  RESOLVED: [],
+};
+
+export function canChangeDisputeStatus(from: DisputeStatus, to: DisputeStatus): boolean {
+  return DISPUTE_STATUS_MOVES[from].includes(to);
+}
+
+/** Resolving is possible from every non-resolved status. */
+export function canResolveDispute(status: DisputeStatus): boolean {
+  return isDisputeActive(status);
+}
+
+export type PaymentEffect = 'RELEASED' | 'REFUNDED' | 'UNCHANGED';
+
+/**
+ * What resolving does to the transaction and the simulated payment. `preDisputeStatus` is the
+ * status the transaction had when the dispute was raised.
+ */
+export function resolutionEffect(
+  outcome: DisputeOutcome,
+  preDisputeStatus: TxnStatus,
+): { status: TxnStatus; payment: PaymentEffect } {
+  switch (outcome) {
+    case 'RELEASE_TO_SELLER':
+      return { status: 'COMPLETED', payment: 'RELEASED' };
+    case 'REFUND_TO_BUYER':
+      return { status: 'REFUNDED', payment: 'REFUNDED' };
+    case 'RESUME_TRANSACTION':
+      return { status: preDisputeStatus, payment: 'UNCHANGED' };
+  }
+}

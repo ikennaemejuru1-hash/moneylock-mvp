@@ -13,6 +13,7 @@ import { Money } from '../../components/Money';
 import { Button } from '../../components/ui/Button';
 import { ApiError } from '../../lib/apiClient';
 import { Card } from '../delivery/DeliveryCards';
+import { RaiseDispute } from '../disputes/RaiseDispute';
 import { transactionsApi } from '../transactions/api';
 import { formatDateTime } from '../transactions/labels';
 import { useIdempotencyKey } from '../transactions/useIdempotencyKey';
@@ -213,11 +214,11 @@ export function InspectionCard({ txn, accessToken, onUpdated }: CardProps) {
         </p>
       ) : null}
       {current === 'PROBLEM_REPORTED' ? (
-        <p role="status" className="rounded-xl bg-attention-100 p-3 text-sm text-attention-700">
-          Your answer is recorded and the payment stays held. Raising a dispute with an
-          administrator is added in the next release. You can change your answer here at any time
-          before you accept.
-        </p>
+        <RaiseDispute
+          txn={txn}
+          accessToken={accessToken}
+          intro="Your answer is recorded and the payment stays held. If the product is not right, raise a dispute and an administrator will review it. You can also change your answer before you accept."
+        />
       ) : null}
       {current === 'AS_EXPECTED' ? (
         <EvidenceUploader txn={txn} accessToken={accessToken} onUpdated={onUpdated} />

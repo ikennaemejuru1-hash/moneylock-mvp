@@ -1,5 +1,8 @@
 import type {
   DeliveryMethod,
+  DisputeCategory,
+  DisputeOutcome,
+  DisputeStatus,
   InspectionResult,
   PartyRole,
   PaymentOutcome,
@@ -120,6 +123,48 @@ export interface EvidenceAccess {
   sizeBytes: number;
 }
 
+export interface DisputeSummaryRecord {
+  id: string;
+  reference: string;
+  status: DisputeStatus;
+  category: DisputeCategory;
+  outcome: DisputeOutcome | null;
+  raisedByRole: PartyRole | null;
+  createdAt: string;
+}
+
+export interface DisputeStatementRecord {
+  id: string;
+  authorRole: PartyRole | null;
+  body: string;
+  createdAt: string;
+}
+
+/** A dispute as parties and admins see it. Internal admin notes are never part of it. */
+export interface DisputeRecord {
+  id: string;
+  reference: string;
+  transactionId: string;
+  transactionReference: string;
+  transactionTitle: string;
+  amountKobo: number;
+  currency: 'NGN';
+  transactionStatus: TxnStatus;
+  raisedByRole: PartyRole | null;
+  /** The caller's role on the transaction, null for an admin who is not a party. */
+  myRole: PartyRole | null;
+  category: DisputeCategory;
+  description: string;
+  status: DisputeStatus;
+  outcome: DisputeOutcome | null;
+  resolutionSummary: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  statements: DisputeStatementRecord[];
+  evidence: EvidenceRecord[];
+}
+
 export interface TransactionRecord extends TransactionSummaryRecord {
   description: string;
   deliveryMethod: DeliveryMethod;
@@ -141,6 +186,7 @@ export interface TransactionRecord extends TransactionSummaryRecord {
   courierLink: { expiresAt: string } | null;
   payment: PaymentRecord | null;
   failedPaymentAttempts: number;
+  dispute: DisputeSummaryRecord | null;
   timeline: TimelineRecord[];
 }
 
@@ -233,6 +279,18 @@ export interface DataLayer {
   ): Promise<TransactionRecord>;
   /** DELIVERED to COMPLETED and payment SECURED to RELEASED, atomically. Buyer only. */
   finalAcceptance(txnId: string, actorId: string): Promise<TransactionRecord>;
+
+  /** Buyer or seller raises a dispute. Moves the transaction to DISPUTED. */
+  raiseDispute(
+    txnId: string,
+    actorId: string,
+    input: { category: DisputeCategory; description: string },
+    reference: string,
+  ): Promise<DisputeRecord>;
+  /** Null when the dispute does not exist or the actor is neither a party nor an admin. */
+  getDispute(disputeId: string, actorId: string): Promise<DisputeRecord | null>;
+  /** A party statement while the dispute is not resolved. */
+  addDisputeStatement(disputeId: string, actorId: string, body: string): Promise<DisputeRecord>;
 
   /** Registers a pending upload row. Does not touch Storage. */
   registerEvidence(txnId: string, actorId: string, input: NewEvidenceInput): Promise<void>;
@@ -340,6 +398,7 @@ function mapTransaction(r: Json): TransactionRecord {
         }
       : null,
     failedPaymentAttempts: Number(r.failed_payment_attempts ?? 0),
+    dispute: mapDisputeSummary((r.dispute as Json | null) ?? null),
     timeline: timeline.map((e) => ({
       action: e.action as string,
       fromStatus: (e.from_status as TxnStatus | null) ?? null,
@@ -347,6 +406,49 @@ function mapTransaction(r: Json): TransactionRecord {
       actorPartyRole: (e.actor_party_role as PartyRole | null) ?? null,
       createdAt: e.created_at as string,
     })),
+  };
+}
+
+function mapDisputeSummary(d: Json | null): DisputeSummaryRecord | null {
+  if (!d) return null;
+  return {
+    id: d.id as string,
+    reference: d.reference as string,
+    status: d.status as DisputeStatus,
+    category: d.category as DisputeCategory,
+    outcome: (d.outcome as DisputeOutcome | null) ?? null,
+    raisedByRole: (d.raised_by_role as PartyRole | null) ?? null,
+    createdAt: d.created_at as string,
+  };
+}
+
+function mapDispute(d: Json): DisputeRecord {
+  return {
+    id: d.id as string,
+    reference: d.reference as string,
+    transactionId: d.transaction_id as string,
+    transactionReference: d.transaction_reference as string,
+    transactionTitle: d.transaction_title as string,
+    amountKobo: Number(d.amount_kobo),
+    currency: 'NGN',
+    transactionStatus: d.transaction_status as TxnStatus,
+    raisedByRole: (d.raised_by_role as PartyRole | null) ?? null,
+    myRole: (d.my_role as PartyRole | null) ?? null,
+    category: d.category as DisputeCategory,
+    description: d.description as string,
+    status: d.status as DisputeStatus,
+    outcome: (d.outcome as DisputeOutcome | null) ?? null,
+    resolutionSummary: (d.resolution_summary as string | null) ?? null,
+    resolvedAt: (d.resolved_at as string | null) ?? null,
+    createdAt: d.created_at as string,
+    updatedAt: d.updated_at as string,
+    statements: ((d.statements as Json[] | null) ?? []).map((n) => ({
+      id: n.id as string,
+      authorRole: (n.author_role as PartyRole | null) ?? null,
+      body: n.body as string,
+      createdAt: n.created_at as string,
+    })),
+    evidence: ((d.evidence as Json[] | null) ?? []).map(mapEvidence),
   };
 }
 
@@ -574,6 +676,36 @@ export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
     async finalAcceptance(txnId, actorId) {
       return mapTransaction(
         await rpc<Json>('fn_final_acceptance', { p_txn: txnId, p_actor: actorId }),
+      );
+    },
+
+    async raiseDispute(txnId, actorId, input, reference) {
+      return mapDispute(
+        await rpc<Json>('fn_raise_dispute', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_category: input.category,
+          p_description: input.description,
+          p_reference: reference,
+        }),
+      );
+    },
+
+    async getDispute(disputeId, actorId) {
+      const row = await rpc<Json | null>('fn_get_dispute', {
+        p_dispute: disputeId,
+        p_actor: actorId,
+      });
+      return row ? mapDispute(row) : null;
+    },
+
+    async addDisputeStatement(disputeId, actorId, body) {
+      return mapDispute(
+        await rpc<Json>('fn_add_dispute_note', {
+          p_dispute: disputeId,
+          p_actor: actorId,
+          p_body: body,
+        }),
       );
     },
 

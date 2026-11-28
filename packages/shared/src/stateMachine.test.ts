@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  DISPUTE_STATUSES,
+  canChangeDisputeStatus,
+  canRaiseDispute,
+  canResolveDispute,
+  isDisputeActive,
+  resolutionEffect,
   PARTY_ROLES,
   TERMINAL_STATUSES,
   TXN_ACTIONS,
@@ -166,6 +172,70 @@ describe('stepsCompleted', () => {
     for (const s of TXN_STATUSES) {
       expect(stepsCompleted(s)).toBeGreaterThanOrEqual(0);
       expect(stepsCompleted(s)).toBeLessThanOrEqual(6);
+    }
+  });
+});
+
+describe('dispute rules', () => {
+  const STATUSES = TXN_STATUSES;
+
+  it('lets the buyer raise from PAYMENT_SECURED, DISPATCHED, DELIVERED and the seller from DISPATCHED, DELIVERED', () => {
+    for (const status of STATUSES) {
+      expect(canRaiseDispute(status, 'BUYER')).toBe(
+        ['PAYMENT_SECURED', 'DISPATCHED', 'DELIVERED'].includes(status),
+      );
+      expect(canRaiseDispute(status, 'SELLER')).toBe(['DISPATCHED', 'DELIVERED'].includes(status));
+      expect(canRaiseDispute(status, null)).toBe(false);
+    }
+  });
+
+  it('never allows ordinary workflow actions while DISPUTED', () => {
+    for (const action of TXN_ACTIONS) {
+      for (const actor of ACTORS) {
+        expect(
+          transition('DISPUTED', action, actor, { inspection: 'AS_EXPECTED' }).ok,
+          `${action} ${JSON.stringify(actor)}`,
+        ).toBe(false);
+      }
+    }
+  });
+
+  it('only moves OPEN to UNDER_REVIEW and between UNDER_REVIEW and AWAITING_INFORMATION', () => {
+    const allowed = new Set([
+      'OPEN>UNDER_REVIEW',
+      'UNDER_REVIEW>AWAITING_INFORMATION',
+      'AWAITING_INFORMATION>UNDER_REVIEW',
+    ]);
+    for (const from of DISPUTE_STATUSES) {
+      for (const to of DISPUTE_STATUSES) {
+        expect(canChangeDisputeStatus(from, to), `${from} to ${to}`).toBe(
+          allowed.has(`${from}>${to}`),
+        );
+      }
+    }
+  });
+
+  it('RESOLVED is terminal and resolving works from every other status', () => {
+    for (const s of DISPUTE_STATUSES) {
+      expect(canResolveDispute(s)).toBe(s !== 'RESOLVED');
+      expect(isDisputeActive(s)).toBe(s !== 'RESOLVED');
+    }
+  });
+
+  it('maps each outcome to its transaction and payment effect', () => {
+    expect(resolutionEffect('RELEASE_TO_SELLER', 'DISPATCHED')).toEqual({
+      status: 'COMPLETED',
+      payment: 'RELEASED',
+    });
+    expect(resolutionEffect('REFUND_TO_BUYER', 'DELIVERED')).toEqual({
+      status: 'REFUNDED',
+      payment: 'REFUNDED',
+    });
+    for (const pre of ['PAYMENT_SECURED', 'DISPATCHED', 'DELIVERED'] as const) {
+      expect(resolutionEffect('RESUME_TRANSACTION', pre)).toEqual({
+        status: pre,
+        payment: 'UNCHANGED',
+      });
     }
   });
 });

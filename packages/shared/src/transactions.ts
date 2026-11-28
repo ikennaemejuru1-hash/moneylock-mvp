@@ -7,7 +7,14 @@ import {
   OTP_LENGTH,
 } from './constants.js';
 import { MAX_AMOUNT_KOBO, MIN_AMOUNT_KOBO } from './money.js';
-import { INSPECTION_RESULTS, PARTY_ROLES, TXN_STATUSES } from './stateMachine.js';
+import {
+  DISPUTE_CATEGORIES,
+  DISPUTE_OUTCOMES,
+  DISPUTE_STATUSES,
+  INSPECTION_RESULTS,
+  PARTY_ROLES,
+  TXN_STATUSES,
+} from './stateMachine.js';
 
 export const partyRoleSchema = z.enum(PARTY_ROLES);
 export const txnStatusSchema = z.enum(TXN_STATUSES);
@@ -75,7 +82,7 @@ export const finalAcceptanceBodySchema = z.strictObject({
   confirm: z.literal(true, 'You must confirm to complete the transaction'),
 });
 
-export const EVIDENCE_CONTEXTS = ['INSPECTION'] as const;
+export const EVIDENCE_CONTEXTS = ['INSPECTION', 'DISPUTE'] as const;
 const evidenceMimeSchema = z.enum(
   Object.keys(EVIDENCE_MIME_TYPES) as [keyof typeof EVIDENCE_MIME_TYPES],
   { error: 'Use a JPEG, PNG, WebP or HEIC photo, or an MP4, MOV or WebM video' },
@@ -215,6 +222,22 @@ export type CourierView = z.infer<typeof courierViewSchema>;
 
 export const courierVerifyResponseSchema = z.object({ delivered: z.literal(true) });
 
+export const disputeCategorySchema = z.enum(DISPUTE_CATEGORIES);
+export const disputeStatusSchema = z.enum(DISPUTE_STATUSES);
+export const disputeOutcomeSchema = z.enum(DISPUTE_OUTCOMES);
+
+/** The dispute on a transaction, as shown on the transaction page (the active one if any). */
+export const disputeSummarySchema = z.object({
+  id: z.uuid(),
+  reference: z.string(),
+  status: disputeStatusSchema,
+  category: disputeCategorySchema,
+  outcome: disputeOutcomeSchema.nullable(),
+  raisedByRole: partyRoleSchema.nullable(),
+  createdAt: z.string(),
+});
+export type DisputeSummary = z.infer<typeof disputeSummarySchema>;
+
 export const transactionDetailSchema = transactionSummarySchema.extend({
   description: z.string(),
   deliveryMethod: deliveryMethodSchema,
@@ -245,6 +268,8 @@ export const transactionDetailSchema = transactionSummarySchema.extend({
   courierLink: z.object({ expiresAt: z.string() }).nullable(),
   payment: paymentSchema.nullable(),
   failedPaymentAttempts: z.number().int(),
+  /** The active dispute, or the latest resolved one. */
+  dispute: disputeSummarySchema.nullable(),
   timeline: z.array(timelineEventSchema),
 });
 export type TransactionDetail = z.infer<typeof transactionDetailSchema>;

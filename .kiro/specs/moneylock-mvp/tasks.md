@@ -56,11 +56,11 @@ Requirement numbers refer to `requirements.md`.
 - [x] 5.5 Tests: final acceptance blocked before delivery, without `AS_EXPECTED`, by non-buyer; atomic `COMPLETED` + `RELEASED`; evidence type/size/count limits; non-party cannot get URLs
 
 ## Phase 6: Disputes (Req 12, 13)
-- [ ] 6.1 Shared: dispute state machine + tests
-- [ ] 6.2 SQL: `fn_raise_dispute`, `fn_add_dispute_note` (party statements)
-- [ ] 6.3 API: raise dispute, dispute view, statements, dispute evidence
-- [ ] 6.4 Web: **Raise a Dispute** button in allowed states, complaint form, submission confirmation, dispute status tracker, dispute banner
-- [ ] 6.5 Tests: allowed states per role; one active dispute; dispatch/OTP/final acceptance blocked while disputed; records not editable
+- [x] 6.1 Shared: dispute state machine + tests
+- [x] 6.2 SQL: `fn_raise_dispute`, `fn_add_dispute_note` (party statements)
+- [x] 6.3 API: raise dispute, dispute view, statements, dispute evidence
+- [x] 6.4 Web: **Raise a Dispute** button in allowed states, complaint form, submission confirmation, dispute status tracker, dispute banner
+- [x] 6.5 Tests: allowed states per role; one active dispute; dispatch/OTP/final acceptance blocked while disputed; records not editable
 
 ## Phase 7: Admin dispute management (Req 14)
 - [ ] 7.1 SQL: `fn_update_dispute_status`, admin notes, `fn_resolve_dispute` (three outcomes), `fn_log_admin_access`

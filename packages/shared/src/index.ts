@@ -7,3 +7,4 @@ export * from './auth.js';
 export * from './money.js';
 export * from './stateMachine.js';
 export * from './transactions.js';
+export * from './disputes.js';

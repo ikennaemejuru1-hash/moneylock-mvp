@@ -1,11 +1,16 @@
 import {
   OTP_MAX_ATTEMPTS,
   nextActionFor,
+  type DisputeView,
   type PartyRole,
   type TransactionDetail,
   type TransactionSummary,
 } from '@moneylock/shared';
-import type { TransactionRecord, TransactionSummaryRecord } from '../data/dataLayer.js';
+import type {
+  DisputeRecord,
+  TransactionRecord,
+  TransactionSummaryRecord,
+} from '../data/dataLayer.js';
 
 function roleOf(rec: TransactionSummaryRecord, userId: string): PartyRole {
   return rec.buyerId === userId ? 'BUYER' : 'SELLER';
@@ -61,6 +66,12 @@ export function toDetail(rec: TransactionRecord, userId: string): TransactionDet
     courierLink: rec.courierLink,
     payment: rec.payment,
     failedPaymentAttempts: rec.failedPaymentAttempts,
+    dispute: rec.dispute,
     timeline: rec.timeline,
   };
+}
+
+/** Statements and evidence are party-visible by design; internal admin notes are not in the record. */
+export function toDisputeView(rec: DisputeRecord): DisputeView {
+  return { ...rec };
 }

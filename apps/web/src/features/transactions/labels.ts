@@ -15,6 +15,12 @@ const TIMELINE_LABELS: Record<string, string> = {
   INSPECTION_RECORDED: 'Inspection answer recorded',
   FINAL_ACCEPTANCE: 'Final acceptance given, simulated payment released',
   EVIDENCE_ADDED: 'Photo or video added',
+  DISPUTE_RAISED: 'Dispute raised',
+  DISPUTE_STATEMENT_ADDED: 'Statement added to the dispute',
+  DISPUTE_STATUS_CHANGED: 'Dispute status updated',
+  DISPUTE_RESOLVED: 'Dispute resolved',
+  PAYMENT_RELEASED: 'Simulated payment released to the seller',
+  PAYMENT_REFUNDED: 'Simulated payment refunded to the buyer',
   DELIVERY_VERIFIED: 'Delivery confirmed with the handover code',
 };
 

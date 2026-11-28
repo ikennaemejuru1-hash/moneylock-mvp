@@ -1190,7 +1190,9 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       expect((await bad({ mimeType: 'video/mp4', sizeBytes: 50 * 1024 * 1024 + 1 })).status).toBe(
         422,
       );
-      expect((await bad({ context: 'DISPUTE' })).status).toBe(422);
+      // DISPUTE evidence is valid input since phase 6, but needs an unresolved dispute.
+      expect((await bad({ context: 'DISPUTE' })).status).toBe(409);
+      expect((await bad({ context: 'OTHER' })).status).toBe(422);
       expect((await bad({ fileName: '' })).status).toBe(422);
       expect((await bad({ fileName: 'x'.repeat(201) })).status).toBe(422);
       expect((await bad({ extra: true })).status).toBe(422);

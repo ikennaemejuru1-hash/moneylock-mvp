@@ -10,6 +10,7 @@ function code(length: number): string {
 }
 
 export const newTransactionReference = (): string => `ML-${code(8)}`;
+export const newDisputeReference = (): string => `DSP-${code(6)}`;
 export const newPaymentReference = (): string => `SIM-${code(8)}`;
 
 /** 32 random bytes as base64url (43 characters, 256 bits). */

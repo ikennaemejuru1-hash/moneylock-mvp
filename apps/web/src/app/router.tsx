@@ -7,6 +7,7 @@ import {
 import { RequireAuth } from '../auth/RequireAuth';
 import { SiteLayout } from '../components/layout/SiteLayout';
 import { RouteErrorPage } from '../pages/RouteErrorPage';
+import { DisputePage } from '../pages/DisputePage';
 import { DashboardPage } from '../pages/DashboardPage';
 import { CourierPage } from '../pages/CourierPage';
 import { HomePage } from '../pages/HomePage';
@@ -33,6 +34,7 @@ export const routes: RouteObject[] = [
           { path: 'app/selling', element: <DashboardPage /> },
           { path: 'app/transactions/new', element: <NewTransactionPage /> },
           { path: 'app/transactions/:id', element: <TransactionPage /> },
+          { path: 'app/disputes/:id', element: <DisputePage /> },
         ],
       },
       { path: 't/:token', element: <SharePage /> },

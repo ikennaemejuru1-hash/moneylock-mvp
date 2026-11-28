@@ -1,8 +1,17 @@
 import { randomUUID } from 'node:crypto';
-import type { InspectionResult, SharePreview, TxnStatus, PartyRole } from '@moneylock/shared';
+import type {
+  DisputeCategory,
+  DisputeOutcome,
+  DisputeStatus,
+  InspectionResult,
+  SharePreview,
+  TxnStatus,
+  PartyRole,
+} from '@moneylock/shared';
 import type {
   AuthUser,
   DataLayer,
+  DisputeRecord,
   EvidenceAccess,
   EvidenceRecord,
   NewEvidenceInput,
@@ -43,6 +52,7 @@ interface StoredTxn {
   deliveryNotes: string | null;
   estDeliveryDays: number;
   status: TxnStatus;
+  preDisputeStatus: TxnStatus | null;
   carrier: string | null;
   trackingRef: string | null;
   acceptedAt: string | null;
@@ -57,7 +67,34 @@ interface StoredTxn {
   updatedAt: string;
 }
 
+interface StoredDispute {
+  id: string;
+  reference: string;
+  transactionId: string;
+  raisedBy: string;
+  raisedByRole: PartyRole;
+  category: DisputeCategory;
+  description: string;
+  status: DisputeStatus;
+  outcome: DisputeOutcome | null;
+  resolutionSummary: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface StoredNote {
+  id: string;
+  disputeId: string;
+  authorId: string;
+  kind: 'PARTY_STATEMENT' | 'ADMIN_INTERNAL';
+  body: string;
+  createdAt: string;
+}
+
 interface StoredEvidence extends NewEvidenceInput {
+  disputeId: string | null;
   transactionId: string;
   uploaderId: string;
   status: 'PENDING_UPLOAD' | 'AVAILABLE' | 'REJECTED';
@@ -85,6 +122,8 @@ const WEEK_MS = 7 * 24 * 3_600_000;
 
 interface StoredAudit extends TimelineRecord {
   transactionId: string;
+  disputeId?: string | null;
+  actorType?: 'USER' | 'ADMIN' | 'COURIER_LINK' | 'SYSTEM';
   actorId: string | null;
   visibility: 'PARTIES' | 'ADMIN';
 }
@@ -110,6 +149,8 @@ export class FakeDataLayer implements DataLayer {
   private readonly audit: StoredAudit[] = [];
   readonly storage = new FakeStorage();
   private readonly evidence: StoredEvidence[] = [];
+  private readonly disputes: StoredDispute[] = [];
+  private readonly notes: StoredNote[] = [];
   private readonly otps = new Map<string, StoredOtp>();
   private readonly links: StoredLink[] = [];
   private readonly idempotency = new Map<string, StoredIdempotency>();
@@ -236,6 +277,66 @@ export class FakeDataLayer implements DataLayer {
     return l ? { expiresAt: new Date(l.expiresAtMs).toISOString() } : null;
   }
 
+  private activeDispute(t: StoredTxn): StoredDispute | undefined {
+    return this.disputes.find((d) => d.transactionId === t.id && d.status !== 'RESOLVED');
+  }
+
+  private disputeSummary(t: StoredTxn): TransactionRecord['dispute'] {
+    const mine = this.disputes.filter((d) => d.transactionId === t.id);
+    const best =
+      mine.find((d) => d.status !== 'RESOLVED') ??
+      [...mine].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    if (!best) return null;
+    return {
+      id: best.id,
+      reference: best.reference,
+      status: best.status,
+      category: best.category,
+      outcome: best.outcome,
+      raisedByRole: this.partyOf(t, best.raisedBy),
+      createdAt: best.createdAt,
+    };
+  }
+
+  private disputeView(d: StoredDispute, actorId: string): DisputeRecord {
+    const t = this.txns.get(d.transactionId)!;
+    return {
+      id: d.id,
+      reference: d.reference,
+      transactionId: t.id,
+      transactionReference: t.reference,
+      transactionTitle: t.title,
+      amountKobo: t.amountKobo,
+      currency: 'NGN',
+      transactionStatus: t.status,
+      raisedByRole: this.partyOf(t, d.raisedBy),
+      myRole: this.partyOf(t, actorId),
+      category: d.category,
+      description: d.description,
+      status: d.status,
+      outcome: d.outcome,
+      resolutionSummary: d.resolutionSummary,
+      resolvedAt: d.resolvedAt,
+      createdAt: d.createdAt,
+      updatedAt: d.updatedAt,
+      statements: this.notes
+        .filter((n) => n.disputeId === d.id && n.kind === 'PARTY_STATEMENT')
+        .map((n) => ({
+          id: n.id,
+          authorRole: this.partyOf(t, n.authorId),
+          body: n.body,
+          createdAt: n.createdAt,
+        })),
+      evidence: this.evidence
+        .filter((e) => e.disputeId === d.id && e.status === 'AVAILABLE')
+        .map((e) => this.evidenceRecord(t, e)),
+    };
+  }
+
+  private isAdmin(userId: string): boolean {
+    return [...this.users.values()].some((u) => u.user.id === userId && u.profile.role === 'admin');
+  }
+
   private view(t: StoredTxn, actorId: string): TransactionRecord {
     const list = this.payments.get(t.id) ?? [];
     const best = [...list].sort(
@@ -273,6 +374,7 @@ export class FakeDataLayer implements DataLayer {
           }
         : null,
       failedPaymentAttempts: list.filter((p) => p.status === 'FAILED').length,
+      dispute: this.disputeSummary(t),
       timeline: this.audit
         .filter((a) => a.transactionId === t.id && a.visibility === 'PARTIES')
         .map(({ action, fromStatus, toStatus, actorPartyRole, createdAt }) => ({
@@ -306,6 +408,7 @@ export class FakeDataLayer implements DataLayer {
       deliveryNotes: input.deliveryNotes ? input.deliveryNotes : null,
       estDeliveryDays: input.estDeliveryDays,
       status: 'PENDING_ACCEPTANCE',
+      preDisputeStatus: null,
       carrier: null,
       trackingRef: null,
       acceptedAt: null,
@@ -597,6 +700,7 @@ export class FakeDataLayer implements DataLayer {
     return this.run(() => {
       const t = this.lock(txnId, actorId);
       if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (this.activeDispute(t)) throw workflowError('ACTIVE_DISPUTE');
       if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
       t.inspectionResult = result;
       t.inspectedAt = t.updatedAt = this.now();
@@ -618,6 +722,7 @@ export class FakeDataLayer implements DataLayer {
     return this.run(() => {
       const t = this.lock(txnId, actorId);
       if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (this.activeDispute(t)) throw workflowError('ACTIVE_DISPUTE');
       if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
       if (t.inspectionResult !== 'AS_EXPECTED') throw workflowError('INSPECTION_REQUIRED');
       const pay = (this.payments.get(t.id) ?? []).find((p) => p.status === 'SECURED');
@@ -627,6 +732,104 @@ export class FakeDataLayer implements DataLayer {
       t.completedAt = t.updatedAt = this.now();
       this.log(t, actorId, 'BUYER', 'FINAL_ACCEPTANCE', 'DELIVERED', 'COMPLETED');
       return this.view(t, actorId);
+    });
+  }
+
+  raiseDispute(
+    txnId: string,
+    actorId: string,
+    input: { category: DisputeCategory; description: string },
+    reference: string,
+  ): Promise<DisputeRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      const role = this.partyOf(t, actorId)!;
+      if (input.description.length < 20 || input.description.length > 2000) {
+        throw workflowError('VALIDATION_FAILED');
+      }
+      if (this.activeDispute(t)) throw workflowError('ACTIVE_DISPUTE');
+      const allowed: TxnStatus[] =
+        role === 'BUYER'
+          ? ['PAYMENT_SECURED', 'DISPATCHED', 'DELIVERED']
+          : ['DISPATCHED', 'DELIVERED'];
+      if (!allowed.includes(t.status)) throw workflowError('INVALID_TRANSITION');
+      const at = this.now();
+      const d: StoredDispute = {
+        id: randomUUID(),
+        reference,
+        transactionId: t.id,
+        raisedBy: actorId,
+        raisedByRole: role,
+        category: input.category,
+        description: input.description,
+        status: 'OPEN',
+        outcome: null,
+        resolutionSummary: null,
+        resolvedBy: null,
+        resolvedAt: null,
+        createdAt: at,
+        updatedAt: at,
+      };
+      this.disputes.push(d);
+      const from = t.status;
+      t.preDisputeStatus = from;
+      t.status = 'DISPUTED';
+      t.updatedAt = this.now();
+      this.audit.push({
+        transactionId: t.id,
+        disputeId: d.id,
+        actorType: 'USER',
+        actorId,
+        visibility: 'PARTIES',
+        action: 'DISPUTE_RAISED',
+        fromStatus: from,
+        toStatus: 'DISPUTED',
+        actorPartyRole: role,
+        createdAt: t.updatedAt,
+      });
+      return this.disputeView(d, actorId);
+    });
+  }
+
+  getDispute(disputeId: string, actorId: string): Promise<DisputeRecord | null> {
+    const d = this.disputes.find((x) => x.id === disputeId);
+    const t = d ? this.txns.get(d.transactionId) : undefined;
+    if (!d || !t || (this.partyOf(t, actorId) === null && !this.isAdmin(actorId))) {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(this.disputeView(d, actorId));
+  }
+
+  addDisputeStatement(disputeId: string, actorId: string, body: string): Promise<DisputeRecord> {
+    return this.run(() => {
+      const d = this.disputes.find((x) => x.id === disputeId);
+      const t = d ? this.txns.get(d.transactionId) : undefined;
+      if (!d || !t || this.partyOf(t, actorId) === null) throw workflowError('NOT_FOUND');
+      if (body.length < 1 || body.length > 2000) throw workflowError('VALIDATION_FAILED');
+      if (d.status === 'RESOLVED') throw workflowError('INVALID_TRANSITION');
+      const at = this.now();
+      this.notes.push({
+        id: randomUUID(),
+        disputeId: d.id,
+        authorId: actorId,
+        kind: 'PARTY_STATEMENT',
+        body,
+        createdAt: at,
+      });
+      d.updatedAt = at;
+      this.audit.push({
+        transactionId: t.id,
+        disputeId: d.id,
+        actorType: 'USER',
+        actorId,
+        visibility: 'PARTIES',
+        action: 'DISPUTE_STATEMENT_ADDED',
+        fromStatus: t.status,
+        toStatus: t.status,
+        actorPartyRole: this.partyOf(t, actorId),
+        createdAt: this.now(),
+      });
+      return this.disputeView(d, actorId);
     });
   }
 
@@ -649,18 +852,32 @@ export class FakeDataLayer implements DataLayer {
       ) {
         throw workflowError('VALIDATION_FAILED');
       }
-      if (input.context !== 'INSPECTION') throw workflowError('BAD_REQUEST');
-      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
-      if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
-      const counted = this.evidence.filter(
-        (e) =>
-          e.transactionId === t.id &&
-          e.context === 'INSPECTION' &&
-          (e.status === 'AVAILABLE' || e.status === 'PENDING_UPLOAD'),
-      );
-      if (counted.length >= 10) throw workflowError('EVIDENCE_LIMIT');
+      let disputeId: string | null = null;
+      if (input.context === 'INSPECTION') {
+        if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+        if (t.status !== 'DELIVERED') throw workflowError('INVALID_TRANSITION');
+        const counted = this.evidence.filter(
+          (e) =>
+            e.transactionId === t.id &&
+            e.context === 'INSPECTION' &&
+            (e.status === 'AVAILABLE' || e.status === 'PENDING_UPLOAD'),
+        );
+        if (counted.length >= 10) throw workflowError('EVIDENCE_LIMIT');
+      } else {
+        const d = this.activeDispute(t);
+        if (!d) throw workflowError('INVALID_TRANSITION');
+        disputeId = d.id;
+        const counted = this.evidence.filter(
+          (e) =>
+            e.disputeId === d.id &&
+            e.uploaderId === actorId &&
+            (e.status === 'AVAILABLE' || e.status === 'PENDING_UPLOAD'),
+        );
+        if (counted.length >= 10) throw workflowError('EVIDENCE_LIMIT');
+      }
       this.evidence.push({
         ...input,
+        disputeId,
         transactionId: t.id,
         uploaderId: actorId,
         status: 'PENDING_UPLOAD',

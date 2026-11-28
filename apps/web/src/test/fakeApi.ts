@@ -1,6 +1,10 @@
 import {
+  canRaiseDispute,
   nextActionFor,
   transition,
+  type DisputeCategory,
+  type DisputeStatus,
+  type DisputeView,
   type PartyRole,
   type TransactionDetail,
   type TxnAction,
@@ -25,7 +29,22 @@ interface Txn {
   body: Record<string, unknown>;
   payments: { reference: string; status: 'FAILED' | 'SECURED' | 'RELEASED'; createdAt: string }[];
   evidence: TransactionDetail['evidence'];
-  pending: Map<string, { fileName: string; mimeType: string; sizeBytes: number }>;
+  pending: Map<
+    string,
+    { fileName: string; mimeType: string; sizeBytes: number; context: 'INSPECTION' | 'DISPUTE' }
+  >;
+  dispute: {
+    id: string;
+    reference: string;
+    raisedBy: string;
+    status: DisputeStatus;
+    category: DisputeCategory;
+    description: string;
+    createdAt: string;
+    statements: DisputeView['statements'];
+    evidence: DisputeView['evidence'];
+  } | null;
+  preDisputeStatus: TxnStatus | null;
   completedAt: string | null;
   carrier: string | null;
   trackingRef: string | null;
@@ -116,7 +135,44 @@ export function installFakeApi(users: FakeApiUser[]) {
           }
         : null,
       failedPaymentAttempts: t.payments.filter((p) => p.status === 'FAILED').length,
+      dispute: t.dispute
+        ? {
+            id: t.dispute.id,
+            reference: t.dispute.reference,
+            status: t.dispute.status,
+            category: t.dispute.category,
+            outcome: null,
+            raisedByRole: t.buyerId === t.dispute.raisedBy ? 'BUYER' : 'SELLER',
+            createdAt: t.dispute.createdAt,
+          }
+        : null,
       timeline: t.timeline,
+    };
+  }
+
+  function disputeView(t: Txn, userId: string): DisputeView {
+    const d = t.dispute!;
+    return {
+      id: d.id,
+      reference: d.reference,
+      transactionId: t.id,
+      transactionReference: `ML-${t.id.toUpperCase().padEnd(8, 'X').slice(0, 8)}`,
+      transactionTitle: String(t.body.title),
+      amountKobo: Number(t.body.amountKobo),
+      currency: 'NGN',
+      transactionStatus: t.status,
+      raisedByRole: t.buyerId === d.raisedBy ? 'BUYER' : 'SELLER',
+      myRole: t.buyerId === userId ? 'BUYER' : 'SELLER',
+      category: d.category,
+      description: d.description,
+      status: d.status,
+      outcome: null,
+      resolutionSummary: null,
+      resolvedAt: null,
+      createdAt: d.createdAt,
+      updatedAt: d.createdAt,
+      statements: d.statements,
+      evidence: d.evidence,
     };
   }
 
@@ -236,6 +292,8 @@ export function installFakeApi(users: FakeApiUser[]) {
         payments: [],
         evidence: [],
         pending: new Map(),
+        dispute: null,
+        preDisputeStatus: null,
         completedAt: null,
         carrier: null,
         trackingRef: null,
@@ -258,10 +316,67 @@ export function installFakeApi(users: FakeApiUser[]) {
         .map((t) => detail(t, u.id));
       return Promise.resolve(json(200, { items, nextCursor: null }));
     }
+    if (method === 'POST' && (m = /^\/transactions\/([^/]+)\/disputes$/.exec(path))) {
+      const t = txns.get(m[1]!);
+      if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
+        return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+      }
+      const role: PartyRole = t.buyerId === u.id ? 'BUYER' : 'SELLER';
+      if (t.dispute) return Promise.resolve(error(409, 'ACTIVE_DISPUTE', 'A dispute is open.'));
+      if (!canRaiseDispute(t.status, role)) {
+        return Promise.resolve(error(409, 'INVALID_TRANSITION', 'Not available.'));
+      }
+      const b = body as { category: DisputeCategory; description: string };
+      const from = t.status;
+      t.preDisputeStatus = from;
+      t.status = 'DISPUTED';
+      t.dispute = {
+        id: crypto.randomUUID(),
+        reference: 'DSP-ABC234',
+        raisedBy: u.id,
+        status: 'OPEN',
+        category: b.category,
+        description: b.description,
+        createdAt: now(),
+        statements: [],
+        evidence: [],
+      };
+      log(t, 'DISPUTE_RAISED', from, role);
+      return Promise.resolve(json(201, disputeView(t, u.id)));
+    }
+    if ((m = /^\/disputes\/([^/]+)(?:\/(statements))?$/.exec(path))) {
+      const t = [...txns.values()].find((x) => x.dispute?.id === m![1]);
+      if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
+        return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+      }
+      if (m[2] === 'statements') {
+        t.dispute!.statements.push({
+          id: crypto.randomUUID(),
+          authorRole: t.buyerId === u.id ? 'BUYER' : 'SELLER',
+          body: (body as { body: string }).body,
+          createdAt: now(),
+        });
+        return Promise.resolve(json(201, disputeView(t, u.id)));
+      }
+      return Promise.resolve(json(200, disputeView(t, u.id)));
+    }
     if ((m = /^\/transactions\/([^/]+)\/(inspection|final-acceptance|evidence)$/.exec(path))) {
       const t = txns.get(m[1]!);
       if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
         return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+      }
+      if (m[2] === 'evidence' && (body as { context?: string }).context === 'DISPUTE') {
+        if (!t.dispute) return Promise.resolve(error(409, 'INVALID_TRANSITION', 'Not available.'));
+        const b = body as { fileName: string; mimeType: string; sizeBytes: number };
+        const evidenceId = crypto.randomUUID();
+        t.pending.set(evidenceId, { ...b, context: 'DISPUTE' });
+        return Promise.resolve(
+          json(201, {
+            evidenceId,
+            uploadUrl: `https://storage.test/upload/${t.id}/${evidenceId}`,
+            expiresInSeconds: 7200,
+          }),
+        );
       }
       if (t.buyerId !== u.id) return Promise.resolve(error(403, 'FORBIDDEN', 'Not allowed.'));
       if (t.status !== 'DELIVERED') {
@@ -275,7 +390,7 @@ export function installFakeApi(users: FakeApiUser[]) {
       if (m[2] === 'evidence') {
         const b = body as { fileName: string; mimeType: string; sizeBytes: number };
         const evidenceId = crypto.randomUUID();
-        t.pending.set(evidenceId, b);
+        t.pending.set(evidenceId, { ...b, context: 'INSPECTION' });
         return Promise.resolve(
           json(201, {
             evidenceId,
@@ -302,7 +417,11 @@ export function installFakeApi(users: FakeApiUser[]) {
     if ((m = /^\/evidence\/([^/]+)\/(complete|url)$/.exec(path))) {
       const all = [...txns.values()];
       if (m[2] === 'url') {
-        const owner = all.find((x) => x.evidence.some((e) => e.id === m![1]));
+        const owner = all.find(
+          (x) =>
+            x.evidence.some((e) => e.id === m![1]) ||
+            x.dispute?.evidence.some((e) => e.id === m![1]),
+        );
         if (!owner || (owner.buyerId !== u.id && owner.sellerId !== u.id)) {
           return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
         }
@@ -316,14 +435,15 @@ export function installFakeApi(users: FakeApiUser[]) {
       owner.pending.delete(m[1]!);
       const item = {
         id: m[1]!,
-        context: 'INSPECTION' as const,
+        context: meta.context,
         fileName: meta.fileName,
         mimeType: meta.mimeType,
         sizeBytes: meta.sizeBytes,
         uploaderRole: 'BUYER' as const,
         createdAt: now(),
       };
-      owner.evidence.push(item);
+      if (meta.context === 'DISPUTE') owner.dispute?.evidence.push(item);
+      else owner.evidence.push(item);
       return Promise.resolve(json(200, item));
     }
     if (

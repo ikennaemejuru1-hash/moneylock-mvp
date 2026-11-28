@@ -3,6 +3,7 @@ import type { Env } from '../config/env.js';
 import type { DataLayer } from '../data/dataLayer.js';
 import { completionRouter } from './completion.js';
 import { deliveryRouter } from './delivery.js';
+import { disputesRouter } from './disputes.js';
 import { evidenceRouter } from './evidence.js';
 import { healthRouter } from './health.js';
 import type { RateLimitConfig } from '../middleware/rateLimit.js';
@@ -32,6 +33,7 @@ export function apiRouter(deps: RouterDeps): Router {
   router.use(deliveryRouter(deps));
   router.use(completionRouter(deps));
   router.use(evidenceRouter(deps));
+  router.use(disputesRouter(deps));
   router.use(shareRouter({ ...deps, rateLimit: deps.shareRateLimit }));
   return router;
 }

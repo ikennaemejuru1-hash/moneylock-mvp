@@ -2,6 +2,7 @@ import {
   DELIVERY_METHOD_LABELS,
   SIMULATION_NOTICE,
   allowedActions,
+  canRaiseDispute,
   type PaymentOutcome,
   type TransactionDetail,
 } from '@moneylock/shared';
@@ -20,6 +21,8 @@ import {
   InspectionCard,
   ReceiptCard,
 } from '../features/completion/CompletionCards';
+import { DisputeBanner, DisputeStatusBadge } from '../features/disputes/DisputeParts';
+import { RaiseDispute } from '../features/disputes/RaiseDispute';
 import { BuyerCodeCard, Card, SellerCodeCard } from '../features/delivery/DeliveryCards';
 import { transactionsApi } from '../features/transactions/api';
 import { formatDateTime } from '../features/transactions/labels';
@@ -161,6 +164,14 @@ export function TransactionPage() {
   const canPay = allowed.includes('PAY_SUCCESS');
   const canDispatch = allowed.includes('DISPATCH');
   const canCancel = allowed.includes('CANCEL');
+  // The inspection card carries its own button once the buyer has said there is a problem.
+  const showRaise =
+    canRaiseDispute(t.status, t.myRole) &&
+    !(
+      t.status === 'DELIVERED' &&
+      t.myRole === 'BUYER' &&
+      t.inspectionResult === 'PROBLEM_REPORTED'
+    );
   const counterparty = t.myRole === 'BUYER' ? t.sellerName : t.buyerName;
 
   function onDispatch(event: FormEvent) {
@@ -295,6 +306,23 @@ export function TransactionPage() {
       ) : (
         <AwaitingInspectionCard txn={t} accessToken={accessToken} />
       );
+  } else if (t.status === 'DISPUTED') {
+    nextAction = (
+      <Card title="Dispute in progress">
+        <p className="text-sm text-ink-700">
+          An administrator is handling this dispute. You can add statements and photos on the
+          dispute page.
+        </p>
+        {t.dispute ? (
+          <Link
+            to={`/app/disputes/${t.dispute.id}`}
+            className="inline-block text-sm font-medium text-brand-700"
+          >
+            Open dispute {t.dispute.reference} <DisputeStatusBadge status={t.dispute.status} />
+          </Link>
+        ) : null}
+      </Card>
+    );
   } else if (t.status === 'COMPLETED') {
     nextAction = <ReceiptCard txn={t} accessToken={accessToken} />;
   } else if (t.status === 'CANCELLED') {
@@ -347,7 +375,19 @@ export function TransactionPage() {
         </p>
       ) : null}
 
+      {t.dispute && t.status === 'DISPUTED' ? <DisputeBanner dispute={t.dispute} /> : null}
+      {t.dispute?.status === 'RESOLVED' ? (
+        <p role="status" className="rounded-xl bg-ink-50 p-3 text-sm text-ink-800">
+          Dispute {t.dispute.reference} was resolved.{' '}
+          <Link to={`/app/disputes/${t.dispute.id}`} className="font-medium text-brand-700">
+            See the decision
+          </Link>
+        </p>
+      ) : null}
+
       {nextAction}
+
+      {showRaise ? <RaiseDispute txn={t} accessToken={accessToken} /> : null}
 
       {canCancel ? (
         <div>
