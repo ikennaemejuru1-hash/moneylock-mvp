@@ -18,15 +18,15 @@ Requirement numbers refer to `requirements.md`.
 - **Checkpoint:** app and API run locally; CI green.
 
 ## Phase 1: Database foundation and authentication (Req 1, 15)
-- [ ] 1.1 Migration: enums, `profiles`, sign-up trigger (role `user`, email copy), role-change guard trigger
-- [ ] 1.2 Migration: all tables from design §5.2 with constraints and indexes
-- [ ] 1.3 RLS: enable everywhere, party/admin `SELECT` policies, no client writes; `is_admin()`
-- [ ] 1.4 Append-only triggers on `audit_log` and `dispute_notes`
-- [ ] 1.5 Documented SQL to grant admin; dev seed without real credentials
-- [ ] 1.6 API: auth middleware (verify token, load profile), `requireAdmin`, email-verified gate, `GET /me`
-- [ ] 1.7 Web: Supabase session, sign-up (both confirmation outcomes), sign-in, sign-out, protected routes, token in API client
-- [ ] 1.8 CI: Supabase integration job (`supabase start`, apply migrations)
-- [ ] 1.9 Tests: 401/403 paths, RLS cross-user isolation, clients cannot write, role column immutable, audit log append-only
+- [x] 1.1 Migration: enums, `profiles`, sign-up trigger (role `user`, email copy), role-change guard trigger
+- [x] 1.2 Migration: all tables from design §5.2 with constraints and indexes
+- [x] 1.3 RLS: enable everywhere, party/admin `SELECT` policies, no client writes; `is_admin()`
+- [x] 1.4 Append-only triggers on `audit_log` and `dispute_notes`
+- [x] 1.5 Documented SQL to grant admin; dev seed without real credentials
+- [x] 1.6 API: auth middleware (verify token, load profile), `requireAdmin`, email-verified gate, `GET /me`
+- [x] 1.7 Web: Supabase session, sign-up (both confirmation outcomes), sign-in, sign-out, protected routes, token in API client
+- [x] 1.8 CI: Supabase integration job (`supabase start`, apply migrations)
+- [x] 1.9 Tests: 401/403 paths, RLS cross-user isolation, clients cannot write, role column immutable, audit log append-only
 
 ## Phase 2: Create, share, accept (Req 2–5)
 - [ ] 2.1 Shared: transaction state machine, Zod schemas, kobo parsing/formatting (+ exhaustive unit tests)

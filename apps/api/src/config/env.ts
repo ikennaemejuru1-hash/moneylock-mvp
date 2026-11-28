@@ -50,6 +50,12 @@ export const envSchema = z
         message: 'This is a publishable/anon key. The API needs the secret (service role) key',
       }),
     REQUIRE_EMAIL_VERIFIED: booleanFlag,
+    OTP_ENCRYPTION_KEY: z
+      .string({ error: 'Required' })
+      .trim()
+      .refine((key) => Buffer.from(key, 'base64').length === 32, {
+        message: 'Must be 32 random bytes, base64 encoded',
+      }),
   })
   .superRefine((env, ctx) => {
     if (env.NODE_ENV === 'production' && !env.SUPABASE_URL.startsWith('https://')) {

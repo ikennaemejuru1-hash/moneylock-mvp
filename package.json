@@ -22,6 +22,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run test --workspaces --if-present",
+    "seed:dev": "node scripts/dev-seed.mjs",
     "check:secrets": "node scripts/check-secrets.mjs",
     "ci": "npm run check:secrets && npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build"
   },

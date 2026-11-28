@@ -30,6 +30,7 @@ describe('loadEnv', () => {
       expect.arrayContaining([
         expect.stringMatching(/^SUPABASE_URL:/),
         expect.stringMatching(/^SUPABASE_SERVICE_ROLE_KEY:/),
+        expect.stringMatching(/^OTP_ENCRYPTION_KEY:/),
       ]),
     );
   });
@@ -59,6 +60,13 @@ describe('loadEnv', () => {
   it('accepts a new-format secret key', () => {
     const env = loadEnv(testEnvSource({ SUPABASE_SERVICE_ROLE_KEY: fakeNewFormatKey('secret') }));
     expect(env.SUPABASE_SERVICE_ROLE_KEY).toBe(fakeNewFormatKey('secret'));
+  });
+
+  it('requires OTP_ENCRYPTION_KEY to be 32 base64 bytes and never echoes it', () => {
+    const short = Buffer.alloc(16, 1).toString('base64');
+    const issues = captureIssues(testEnvSource({ OTP_ENCRYPTION_KEY: short }));
+    expect(issues).toContain('OTP_ENCRYPTION_KEY: Must be 32 random bytes, base64 encoded');
+    expect(issues.join('\n')).not.toContain(short);
   });
 
   it('requires https for Supabase in production', () => {

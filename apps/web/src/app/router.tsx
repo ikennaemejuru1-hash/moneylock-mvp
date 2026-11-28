@@ -4,9 +4,13 @@ import {
   type DataRouter,
   type RouteObject,
 } from 'react-router';
+import { RequireAuth } from '../auth/RequireAuth';
 import { SiteLayout } from '../components/layout/SiteLayout';
 import { RouteErrorPage } from '../pages/RouteErrorPage';
+import { DashboardPage } from '../pages/DashboardPage';
 import { HomePage } from '../pages/HomePage';
+import { SignInPage } from '../pages/SignInPage';
+import { SignUpPage } from '../pages/SignUpPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
 
 export const routes: RouteObject[] = [
@@ -15,6 +19,12 @@ export const routes: RouteObject[] = [
     errorElement: <RouteErrorPage />,
     children: [
       { index: true, element: <HomePage /> },
+      { path: 'sign-up', element: <SignUpPage /> },
+      { path: 'sign-in', element: <SignInPage /> },
+      {
+        element: <RequireAuth />,
+        children: [{ path: 'dashboard', element: <DashboardPage /> }],
+      },
       { path: '*', element: <NotFoundPage /> },
     ],
   },

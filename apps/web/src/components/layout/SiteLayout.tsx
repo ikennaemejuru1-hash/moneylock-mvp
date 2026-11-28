@@ -1,9 +1,11 @@
 import { PRODUCT_DISCLAIMER } from '@moneylock/shared';
-import { Outlet } from 'react-router';
+import { Link, Outlet } from 'react-router';
+import { useAuth } from '../../auth/authContext';
 import { Logo } from '../Logo';
 import { SimulationNotice } from '../SimulationNotice';
 
 export function SiteLayout() {
+  const { session, service } = useAuth();
   return (
     <div className="flex min-h-dvh flex-col">
       <a
@@ -20,6 +22,29 @@ export function SiteLayout() {
             <a href="/#how-it-works" className="rounded-md px-2 py-1 hover:text-ink-900">
               How it works
             </a>
+            {session ? (
+              <>
+                <Link to="/dashboard" className="ml-2 rounded-md px-2 py-1 hover:text-ink-900">
+                  Dashboard
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => void service?.signOut()}
+                  className="ml-2 rounded-md px-2 py-1 hover:text-ink-900"
+                >
+                  Sign out
+                </button>
+              </>
+            ) : (
+              <>
+                <Link to="/sign-in" className="ml-2 rounded-md px-2 py-1 hover:text-ink-900">
+                  Sign in
+                </Link>
+                <Link to="/sign-up" className="ml-2 rounded-md px-2 py-1 hover:text-ink-900">
+                  Sign up
+                </Link>
+              </>
+            )}
           </nav>
         </div>
       </header>

@@ -5,6 +5,8 @@ import helmet from 'helmet';
 import type { Logger } from 'pino';
 import { pinoHttp } from 'pino-http';
 import type { Env } from './config/env.js';
+import { createSupabaseDataLayer, type DataLayer } from './data/dataLayer.js';
+import { createSupabaseAdminClient } from './lib/supabase.js';
 import { createLogger, httpSerializers } from './lib/logger.js';
 import { errorHandler, notFoundHandler } from './middleware/errorHandler.js';
 import {
@@ -21,9 +23,11 @@ export interface AppOptions {
   env: Env;
   logger?: Logger;
   rateLimit?: RateLimitConfig;
+  /** Defaults to the Supabase-backed implementation. Tests inject an in-memory fake. */
+  data?: DataLayer;
 }
 
-export function createApp({ env, logger, rateLimit }: AppOptions): Express {
+export function createApp({ env, logger, rateLimit, data }: AppOptions): Express {
   const log = logger ?? createLogger(env);
   const app = express();
 
@@ -54,7 +58,10 @@ export function createApp({ env, logger, rateLimit }: AppOptions): Express {
   app.use(express.json({ limit: JSON_BODY_LIMIT }));
   app.use(createRateLimiter(rateLimit ?? DEFAULT_GLOBAL_RATE_LIMIT));
 
-  app.use(API_BASE_PATH, apiRouter());
+  app.use(
+    API_BASE_PATH,
+    apiRouter({ env, data: data ?? createSupabaseDataLayer(createSupabaseAdminClient(env)) }),
+  );
 
   app.use(notFoundHandler);
   app.use(errorHandler);

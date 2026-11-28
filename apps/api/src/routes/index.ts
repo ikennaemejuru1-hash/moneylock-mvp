@@ -1,7 +1,15 @@
 import { Router } from 'express';
+import type { Env } from '../config/env.js';
+import type { DataLayer } from '../data/dataLayer.js';
 import { healthRouter } from './health.js';
+import { meRouter } from './me.js';
 
-export function apiRouter(): Router {
+export interface RouterDeps {
+  env: Env;
+  data: DataLayer;
+}
+
+export function apiRouter(deps: RouterDeps): Router {
   const router = Router();
 
   // API responses can contain personal and transaction data: never cache them.
@@ -11,5 +19,6 @@ export function apiRouter(): Router {
   });
 
   router.use(healthRouter());
+  router.use(meRouter(deps));
   return router;
 }

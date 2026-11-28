@@ -72,9 +72,6 @@ export function HomePage() {
               See how it works
             </ButtonLink>
           </div>
-          <p className="mt-6 text-sm text-ink-300">
-            Accounts and transactions are coming in the next release.
-          </p>
         </div>
       </section>
 

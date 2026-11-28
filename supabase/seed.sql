@@ -1,0 +1,2 @@
+-- Intentionally empty. Local seed users are created with `npm run seed:dev`, which generates
+-- random passwords at run time so no credentials are stored in the repository.

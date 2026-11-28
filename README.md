@@ -64,6 +64,7 @@ Real values never go in git. `.env` files are gitignored, and CI fails if a key-
 | `CORS_ORIGINS` | no | Comma-separated origins allowed cross-origin. Leave empty when same-origin |
 | `TRUST_PROXY_HOPS` | no | `0` locally, `1` on Vercel |
 | `REQUIRE_EMAIL_VERIFIED` | no | `false` during development; `true` before a public pilot |
+| `OTP_ENCRYPTION_KEY` | yes | 32 random bytes, base64. Generate: `node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"` |
 
 The API validates these at startup and exits with the names of any missing or invalid variables. It never prints their values. It also rejects a publishable/anon key supplied as the service-role key.
 
