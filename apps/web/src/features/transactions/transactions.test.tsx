@@ -330,3 +330,87 @@ describe('transaction page', () => {
     expect(screen.queryByRole('button', { name: 'Mark dispatched' })).not.toBeInTheDocument();
   });
 });
+
+describe('delivery code (Req 8, 9)', () => {
+  async function dispatchedDeal() {
+    const api = installFakeApi([sam, bola]);
+    const t = await seed(sam);
+    await call(bola, `/share/${t.shareToken}/accept`, { acceptTerms: true });
+    await call(bola, `/transactions/${t.id}/payment`, { outcome: 'SUCCESS' });
+    await call(sam, `/transactions/${t.id}/dispatch`, {});
+    return { api, t };
+  }
+
+  it('buyer: sees the handover code, can issue a new one, and is told it does not release payment', async () => {
+    const { t } = await dispatchedDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, bola);
+
+    expect(await screen.findByLabelText('Delivery code')).toHaveTextContent('482913');
+    expect(screen.getByText(/does not release any payment/i)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Issue a new code' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Delivery code')).toHaveTextContent('739104');
+    });
+    expect(await screen.findByText('New delivery code issued')).toBeInTheDocument();
+  });
+
+  it('seller: never sees the code; a wrong code shows attempts left; the right code marks delivered only', async () => {
+    const { t } = await dispatchedDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, sam);
+
+    const input = await screen.findByLabelText('Delivery code');
+    expect(screen.queryByText('482913')).not.toBeInTheDocument();
+    await user.type(input, '111111');
+    await user.click(screen.getByRole('button', { name: 'Confirm delivery' }));
+    expect(await screen.findByText(/not correct\. 4 attempts left/i)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Delivery code'), '482913');
+    await user.click(screen.getByRole('button', { name: 'Confirm delivery' }));
+    expect(await screen.findByText(/payment is still held/i)).toBeInTheDocument();
+    expect(screen.getByText('Delivery confirmed with the handover code')).toBeInTheDocument();
+    expect(screen.queryByText('Payment released')).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Completed' })).not.toBeInTheDocument();
+  });
+
+  it('seller: asks for 6 digits before sending anything', async () => {
+    const { api, t } = await dispatchedDeal();
+    const user = userEvent.setup();
+    renderAs(`/app/transactions/${t.id}`, sam);
+    await user.type(await screen.findByLabelText('Delivery code'), '123');
+    await user.click(screen.getByRole('button', { name: 'Confirm delivery' }));
+    expect(await screen.findByText('Enter the 6-digit code.')).toBeInTheDocument();
+    expect(api.requests.some((r) => r.path.endsWith('/delivery/verify'))).toBe(false);
+  });
+
+  it('seller creates a courier link, shown once; the courier enters the code on /d/:token', async () => {
+    const { t } = await dispatchedDeal();
+    const user = userEvent.setup();
+    const { unmount } = render(
+      <App
+        router={createTestRouter(`/app/transactions/${t.id}`)}
+        authService={createFakeAuthService({ initial: session(sam) })}
+      />,
+    );
+    await user.click(await screen.findByRole('button', { name: 'Create courier link' }));
+    const link = await screen.findByLabelText('Courier link (shown once)');
+    const url = (link as HTMLInputElement).value;
+    expect(url).toMatch(/\/d\/C{43}$/);
+    unmount();
+
+    renderAs(new URL(url).pathname, null);
+    expect(await screen.findByText('Used phone')).toBeInTheDocument();
+    expect(screen.getByText('Bola')).toBeInTheDocument();
+    expect(screen.queryByText(/5,000/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText('Delivery code'), '482913');
+    await user.click(screen.getByRole('button', { name: 'Confirm delivery' }));
+    expect(await screen.findByText(/delivery recorded/i)).toBeInTheDocument();
+  });
+
+  it('courier: an inactive link says so', async () => {
+    installFakeApi([sam, bola]);
+    renderAs(`/d/${'Z'.repeat(43)}`, null);
+    expect(await screen.findByText('This link is no longer active')).toBeInTheDocument();
+  });
+});

@@ -3,6 +3,9 @@ import {
   transactionDetailSchema,
   transactionListSchema,
   sharePreviewSchema,
+  courierLinkIssuedSchema,
+  courierViewSchema,
+  deliveryOtpResponseSchema,
   apiErrorBodySchema,
   transition,
   type Actor,
@@ -11,6 +14,8 @@ import {
 } from '@moneylock/shared';
 import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { decryptOtp } from '../src/lib/otp.js';
+import { testEnvSource } from './helpers.js';
 import { HARNESS_FACTORIES, type Harness, type TestUser } from './harness.js';
 
 /**
@@ -83,6 +88,32 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
         .post(`/api/v1/transactions/${id}/dispatch`)
         .set('Authorization', `Bearer ${u.token}`)
         .send(body),
+    getOtp: (u: TestUser, id: string) =>
+      request(h.app)
+        .get(`/api/v1/transactions/${id}/delivery/otp`)
+        .set('Authorization', `Bearer ${u.token}`),
+    reissue: (u: TestUser, id: string) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/delivery/otp/reissue`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({}),
+    verify: (u: TestUser, id: string, otp: string) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/delivery/verify`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({ otp }),
+    issueLink: (u: TestUser, id: string) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/courier-link`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({}),
+    revokeLink: (u: TestUser, id: string) =>
+      request(h.app)
+        .delete(`/api/v1/transactions/${id}/courier-link`)
+        .set('Authorization', `Bearer ${u.token}`),
+    courierView: (token: string) => request(h.app).get(`/api/v1/courier/${token}`),
+    courierVerify: (token: string, otp: string) =>
+      request(h.app).post(`/api/v1/courier/${token}/verify`).send({ otp }),
   };
 
   /** Creates a seller-created transaction and returns its id and share token. */
@@ -104,6 +135,27 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
     expect((await api.pay(buyer, t.id, 'SUCCESS')).status).toBe(200);
     return t;
   }
+
+  async function dispatched() {
+    const t = await secured();
+    expect((await api.dispatch(seller, t.id)).status).toBe(200);
+    return t;
+  }
+
+  async function codeOf(t: { id: string }): Promise<string> {
+    const res = await api.getOtp(buyer, t.id);
+    expect(res.status).toBe(200);
+    return deliveryOtpResponseSchema.parse(res.body).code;
+  }
+
+  async function delivered() {
+    const t = await dispatched();
+    expect((await api.verify(seller, t.id, await codeOf(t))).status).toBe(200);
+    return t;
+  }
+
+  /** A 6-digit code that is not `code`. */
+  const wrongCode = (code: string) => (code === '000000' ? '000001' : '000000');
 
   function errorCode(body: unknown): string {
     return apiErrorBodySchema.parse(body).error.code;
@@ -676,6 +728,229 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
     });
   });
 
+  describe('delivery code and courier link (Req 8, 9)', () => {
+    const key = testEnvSource().OTP_ENCRYPTION_KEY;
+
+    it('issues the code at dispatch, stored only as ciphertext', async () => {
+      const t = await dispatched();
+      const code = await codeOf(t);
+      expect(code).toMatch(/^\d{6}$/);
+      const stored = await h.storedOtp(t.id);
+      expect(stored).not.toBeNull();
+      expect(stored).not.toContain(code);
+      expect(decryptOtp(stored ?? '', key)).toBe(code);
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.deliveryCode).toMatchObject({ failedAttempts: 0, attemptsRemaining: 5 });
+      expect(JSON.stringify(detail)).not.toContain(code);
+    });
+
+    it('only the buyer can view the code, and it is never cached', async () => {
+      const t = await dispatched();
+      const ok = await api.getOtp(buyer, t.id);
+      expect(ok.headers['cache-control']).toContain('no-store');
+      expect((await api.getOtp(seller, t.id)).status).toBe(403);
+      expect((await api.getOtp(carol, t.id)).status).toBe(404);
+    });
+
+    it('is not available before dispatch', async () => {
+      const t = await secured();
+      expect((await api.getOtp(buyer, t.id)).status).toBe(409);
+    });
+
+    it('correct code moves to DELIVERED only: payment stays SECURED, no inspection, no completion', async () => {
+      const t = await dispatched();
+      const res = await api.verify(seller, t.id, await codeOf(t));
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('DELIVERED');
+      expect(detail.deliveredAt).not.toBeNull();
+      expect(detail.payment?.status).toBe('SECURED');
+      expect(detail.deliveryCode).toBeNull();
+      const actions = detail.timeline.map((e) => e.action);
+      expect(actions.at(-1)).toBe('DELIVERY_VERIFIED');
+      expect(actions).not.toContain('FINAL_ACCEPTANCE');
+      expect(actions).not.toContain('INSPECTION_RECORDED');
+    });
+
+    it('only the seller can enter the code', async () => {
+      const t = await dispatched();
+      const code = await codeOf(t);
+      expect((await api.verify(buyer, t.id, code)).status).toBe(403);
+      expect((await api.verify(carol, t.id, code)).status).toBe(404);
+      expect(transactionDetailSchema.parse((await api.get(buyer, t.id)).body).status).toBe(
+        'DISPATCHED',
+      );
+    });
+
+    it('validates the code format', async () => {
+      const t = await dispatched();
+      expect((await api.verify(seller, t.id, '12345')).status).toBe(422);
+      expect((await api.verify(seller, t.id, 'abcdef')).status).toBe(422);
+    });
+
+    it('counts wrong codes, reports attempts left, and locks at 5', async () => {
+      const t = await dispatched();
+      const bad = wrongCode(await codeOf(t));
+      for (let i = 1; i <= 4; i += 1) {
+        const res = await api.verify(seller, t.id, bad);
+        expect(res.status).toBe(422);
+        expect(errorCode(res.body)).toBe('OTP_INCORRECT');
+        expect(res.body.error.message).toContain(
+          `${5 - i} ${5 - i === 1 ? 'attempt' : 'attempts'}`,
+        );
+      }
+      const locked = await api.verify(seller, t.id, bad);
+      expect(locked.status).toBe(422);
+      expect(errorCode(locked.body)).toBe('OTP_LOCKED');
+      // Even the correct code is refused once locked.
+      const right = await api.verify(seller, t.id, await codeOf(t));
+      expect(errorCode(right.body)).toBe('OTP_LOCKED');
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.status).toBe('DISPATCHED');
+      expect(detail.deliveryCode).toMatchObject({ locked: true, attemptsRemaining: 0 });
+    });
+
+    it('rejects an expired code with 410 OTP_EXPIRED', async () => {
+      const t = await dispatched();
+      const code = await codeOf(t);
+      await h.expire(t.id, 'otp');
+      const res = await api.verify(seller, t.id, code);
+      expect(res.status).toBe(410);
+      expect(errorCode(res.body)).toBe('OTP_EXPIRED');
+    });
+
+    it('reissue gives a new code, invalidates the old one and resets the counter', async () => {
+      const t = await dispatched();
+      const old = await codeOf(t);
+      for (let i = 0; i < 5; i += 1) await api.verify(seller, t.id, wrongCode(old));
+      expect(errorCode((await api.verify(seller, t.id, old)).body)).toBe('OTP_LOCKED');
+
+      expect((await api.reissue(seller, t.id)).status).toBe(403);
+      expect((await api.reissue(carol, t.id)).status).toBe(404);
+      const res = await api.reissue(buyer, t.id);
+      expect(res.status).toBe(200);
+      expect(transactionDetailSchema.parse(res.body).deliveryCode).toMatchObject({
+        locked: false,
+        failedAttempts: 0,
+      });
+      const fresh = await codeOf(t);
+      if (fresh !== old) {
+        const stale = await api.verify(seller, t.id, old);
+        expect(errorCode(stale.body)).toBe('OTP_INCORRECT');
+      }
+      expect((await api.verify(seller, t.id, fresh)).status).toBe(200);
+    });
+
+    it('a second correct submission after delivery is a 409', async () => {
+      const t = await dispatched();
+      const code = await codeOf(t);
+      const [a, b] = await Promise.all([
+        api.verify(seller, t.id, code),
+        api.verify(seller, t.id, code),
+      ]);
+      expect([a.status, b.status].sort()).toEqual([200, 409]);
+    });
+
+    it('is blocked once the transaction is no longer DISPATCHED', async () => {
+      const t = await delivered();
+      expect((await api.verify(seller, t.id, '123456')).status).toBe(409);
+      expect((await api.getOtp(buyer, t.id)).status).toBe(409);
+      expect((await api.reissue(buyer, t.id)).status).toBe(409);
+    });
+
+    describe('courier link', () => {
+      it('only the seller can issue it, and only while DISPATCHED', async () => {
+        const early = await secured();
+        expect((await api.issueLink(seller, early.id)).status).toBe(409);
+        const t = await dispatched();
+        expect((await api.issueLink(buyer, t.id)).status).toBe(403);
+        expect((await api.issueLink(carol, t.id)).status).toBe(404);
+        const res = await api.issueLink(seller, t.id);
+        expect(res.status).toBe(201);
+        courierLinkIssuedSchema.parse(res.body);
+      });
+
+      it('shows a courier only the title and the buyer first name', async () => {
+        const t = await dispatched();
+        const { token } = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        const res = await api.courierView(token);
+        expect(res.status).toBe(200);
+        expect(courierViewSchema.parse(res.body)).toEqual({
+          title: 'Used phone',
+          buyerFirstName: 'Bola',
+        });
+        expect(Object.keys(res.body).sort()).toEqual(['buyerFirstName', 'title']);
+      });
+
+      it('lets the courier verify the code: DELIVERED only, link then stops working', async () => {
+        const t = await dispatched();
+        const { token } = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        const res = await api.courierVerify(token, await codeOf(t));
+        expect(res.status).toBe(200);
+        expect(res.body).toEqual({ delivered: true });
+        const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+        expect(detail.status).toBe('DELIVERED');
+        expect(detail.payment?.status).toBe('SECURED');
+        expect(detail.timeline.at(-1)?.action).toBe('DELIVERY_VERIFIED');
+        expect((await api.courierView(token)).status).toBe(410);
+        expect((await api.courierVerify(token, '123456')).status).toBe(410);
+      });
+
+      it('shares the failed-attempt counter with the seller', async () => {
+        const t = await dispatched();
+        const { token } = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        const bad = wrongCode(await codeOf(t));
+        await api.verify(seller, t.id, bad);
+        await api.verify(seller, t.id, bad);
+        await api.courierVerify(token, bad);
+        await api.courierVerify(token, bad);
+        const last = await api.courierVerify(token, bad);
+        expect(errorCode(last.body)).toBe('OTP_LOCKED');
+        expect(errorCode((await api.verify(seller, t.id, bad)).body)).toBe('OTP_LOCKED');
+      });
+
+      it('a new link revokes the previous one, and the seller can revoke', async () => {
+        const t = await dispatched();
+        const first = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        const second = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        expect(second.token).not.toBe(first.token);
+        expect((await api.courierView(first.token)).status).toBe(410);
+        expect((await api.courierView(second.token)).status).toBe(200);
+        expect((await api.revokeLink(buyer, t.id)).status).toBe(403);
+        expect((await api.revokeLink(seller, t.id)).status).toBe(200);
+        expect((await api.courierView(second.token)).status).toBe(410);
+        expect((await api.revokeLink(seller, t.id)).status).toBe(409);
+      });
+
+      it('expires, and an unknown token is 404', async () => {
+        const t = await dispatched();
+        const { token } = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        await h.expire(t.id, 'courier');
+        const res = await api.courierView(token);
+        expect(res.status).toBe(410);
+        expect(errorCode(res.body)).toBe('LINK_EXPIRED');
+        expect((await api.courierView('C'.repeat(43))).status).toBe(404);
+        expect((await api.courierView('short')).status).toBe(404);
+      });
+
+      it('stops working once the seller has verified the code', async () => {
+        const t = await dispatched();
+        const { token } = courierLinkIssuedSchema.parse((await api.issueLink(seller, t.id)).body);
+        await api.verify(seller, t.id, await codeOf(t));
+        expect((await api.courierView(token)).status).toBe(410);
+      });
+
+      it('only the seller sees the active link state on the transaction', async () => {
+        const t = await dispatched();
+        await api.issueLink(seller, t.id);
+        const mine = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+        const theirs = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+        expect(mine.courierLink).not.toBeNull();
+        expect(theirs.courierLink).toBeNull();
+      });
+    });
+  });
+
   describe('timeline (party view)', () => {
     it('lists audit events without actor ids or metadata', async () => {
       const t = await secured();
@@ -704,6 +979,7 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       'ACCEPTED',
       'PAYMENT_SECURED',
       'DISPATCHED',
+      'DELIVERED',
       'CANCELLED',
     ];
     const ACTIONS: TxnAction[] = [
@@ -713,6 +989,8 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       'PAY_SUCCESS',
       'PAY_FAILURE',
       'DISPATCH',
+      'VERIFY_OTP',
+      'REISSUE_OTP',
     ];
     const KINDS: Kind[] = ['creator', 'counterparty', 'outsider'];
 
@@ -722,9 +1000,10 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
       if (status === 'CANCELLED') await api.cancel(seller, t.id);
       if (status !== 'PENDING_ACCEPTANCE' && status !== 'CANCELLED')
         await api.accept(buyer, t.token);
-      if (status === 'PAYMENT_SECURED' || status === 'DISPATCHED')
+      if (status === 'PAYMENT_SECURED' || status === 'DISPATCHED' || status === 'DELIVERED')
         await api.pay(buyer, t.id, 'SUCCESS');
-      if (status === 'DISPATCHED') await api.dispatch(seller, t.id);
+      if (status === 'DISPATCHED' || status === 'DELIVERED') await api.dispatch(seller, t.id);
+      if (status === 'DELIVERED') await api.verify(seller, t.id, await codeOf(t));
       return t;
     }
 
@@ -765,6 +1044,15 @@ describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factor
           break;
         case 'DISPATCH':
           res = await api.dispatch(user, t.id);
+          break;
+        case 'VERIFY_OTP': {
+          // The right code when one exists; the buyer is the only one who can read it.
+          const code = status === 'DISPATCHED' ? await codeOf(t) : '123456';
+          res = await api.verify(user, t.id, code);
+          break;
+        }
+        case 'REISSUE_OTP':
+          res = await api.reissue(user, t.id);
           break;
       }
 

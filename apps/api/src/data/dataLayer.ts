@@ -57,6 +57,40 @@ export interface TimelineRecord {
   createdAt: string;
 }
 
+export interface DeliveryCodeRecord {
+  issuedAt: string;
+  expiresAt: string;
+  failedAttempts: number;
+  locked: boolean;
+  expired: boolean;
+}
+
+/** What the API needs to compare a submitted code. The ciphertext never leaves the API. */
+export interface OtpCheck {
+  txnId: string;
+  ciphertext: string;
+  issuedAt: string;
+  expiresAt: string;
+  failedAttempts: number;
+  locked: boolean;
+}
+
+export interface VerifyOtpInput {
+  txnId: string;
+  /** The seller, or null for a courier link. */
+  actorId: string | null;
+  /** SHA-256 of the courier token, or null for the seller path. */
+  tokenHash: string | null;
+  /** The issued_at of the code that was compared. A reissue in between makes this stale. */
+  issuedAt: string;
+  matched: boolean;
+}
+
+export interface VerifyOtpResult {
+  outcome: 'OK' | 'INCORRECT' | 'LOCKED';
+  attemptsRemaining: number;
+}
+
 export interface TransactionRecord extends TransactionSummaryRecord {
   description: string;
   deliveryMethod: DeliveryMethod;
@@ -69,7 +103,10 @@ export interface TransactionRecord extends TransactionSummaryRecord {
   acceptedAt: string | null;
   paidAt: string | null;
   dispatchedAt: string | null;
+  deliveredAt: string | null;
   cancelledAt: string | null;
+  deliveryCode: DeliveryCodeRecord | null;
+  courierLink: { expiresAt: string } | null;
   payment: PaymentRecord | null;
   failedPaymentAttempts: number;
   timeline: TimelineRecord[];
@@ -138,8 +175,23 @@ export interface DataLayer {
   markDispatched(
     txnId: string,
     actorId: string,
-    input: { carrier: string | undefined; trackingRef: string | undefined },
+    input: {
+      carrier: string | undefined;
+      trackingRef: string | undefined;
+      /** AES-256-GCM ciphertext of the delivery code, stored in the same step as dispatch. */
+      otpCiphertext: string;
+    },
   ): Promise<TransactionRecord>;
+
+  /** Seller (to verify) or buyer (to view) fetches the encrypted code. Throws if not allowed. */
+  getOtpForCheck(txnId: string, actorId: string, role: PartyRole): Promise<OtpCheck>;
+  getOtpForCourier(tokenHash: string): Promise<OtpCheck>;
+  /** Records the verdict. A correct code moves the transaction to DELIVERED and nothing else. */
+  verifyDeliveryOtp(input: VerifyOtpInput): Promise<VerifyOtpResult>;
+  reissueOtp(txnId: string, actorId: string, otpCiphertext: string): Promise<TransactionRecord>;
+  issueCourierLink(txnId: string, actorId: string, tokenHash: string): Promise<TransactionRecord>;
+  revokeCourierLink(txnId: string, actorId: string): Promise<TransactionRecord>;
+  getCourierView(tokenHash: string): Promise<{ title: string; buyerFirstName: string }>;
 
   claimIdempotencyKey(
     userId: string,
@@ -185,6 +237,8 @@ function mapSummary(r: Json): TransactionSummaryRecord {
 function mapTransaction(r: Json): TransactionRecord {
   const payment = r.payment as Json | null;
   const timeline = (r.timeline as Json[] | null) ?? [];
+  const code = r.delivery_code as Json | null;
+  const link = r.courier_link as Json | null;
   const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
   return {
     ...mapSummary(r),
@@ -198,7 +252,18 @@ function mapTransaction(r: Json): TransactionRecord {
     acceptedAt: str(r.accepted_at),
     paidAt: str(r.paid_at),
     dispatchedAt: str(r.dispatched_at),
+    deliveredAt: str(r.delivered_at),
     cancelledAt: str(r.cancelled_at),
+    deliveryCode: code
+      ? {
+          issuedAt: code.issued_at as string,
+          expiresAt: code.expires_at as string,
+          failedAttempts: Number(code.failed_attempts),
+          locked: Boolean(code.locked),
+          expired: Boolean(code.expired),
+        }
+      : null,
+    courierLink: link ? { expiresAt: link.expires_at as string } : null,
     payment: payment
       ? {
           reference: payment.reference as string,
@@ -215,6 +280,17 @@ function mapTransaction(r: Json): TransactionRecord {
       actorPartyRole: (e.actor_party_role as PartyRole | null) ?? null,
       createdAt: e.created_at as string,
     })),
+  };
+}
+
+function mapOtpCheck(r: Json): OtpCheck {
+  return {
+    txnId: r.txn_id as string,
+    ciphertext: r.ciphertext as string,
+    issuedAt: r.issued_at as string,
+    expiresAt: r.expires_at as string,
+    failedAttempts: Number(r.failed_attempts),
+    locked: Boolean(r.locked),
   };
 }
 
@@ -348,8 +424,64 @@ export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
           p_actor: actorId,
           p_carrier: input.carrier ?? null,
           p_tracking_ref: input.trackingRef ?? null,
+          p_otp_ciphertext: input.otpCiphertext,
         }),
       );
+    },
+
+    async getOtpForCheck(txnId, actorId, role) {
+      return mapOtpCheck(
+        await rpc<Json>('fn_get_otp_for_check', { p_txn: txnId, p_actor: actorId, p_role: role }),
+      );
+    },
+
+    async getOtpForCourier(tokenHash) {
+      return mapOtpCheck(await rpc<Json>('fn_get_otp_for_courier', { p_token_hash: tokenHash }));
+    },
+
+    async verifyDeliveryOtp(input) {
+      const r = await rpc<{ outcome: VerifyOtpResult['outcome']; attempts_remaining: number }>(
+        'fn_verify_delivery_otp',
+        {
+          p_txn: input.txnId,
+          p_actor: input.actorId,
+          p_token_hash: input.tokenHash,
+          p_issued_at: input.issuedAt,
+          p_matched: input.matched,
+        },
+      );
+      return { outcome: r.outcome, attemptsRemaining: Number(r.attempts_remaining) };
+    },
+
+    async reissueOtp(txnId, actorId, otpCiphertext) {
+      return mapTransaction(
+        await rpc<Json>('fn_reissue_otp', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_otp_ciphertext: otpCiphertext,
+        }),
+      );
+    },
+
+    async issueCourierLink(txnId, actorId, tokenHash) {
+      return mapTransaction(
+        await rpc<Json>('fn_issue_courier_link', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_token_hash: tokenHash,
+        }),
+      );
+    },
+
+    async revokeCourierLink(txnId, actorId) {
+      return mapTransaction(
+        await rpc<Json>('fn_revoke_courier_link', { p_txn: txnId, p_actor: actorId }),
+      );
+    },
+
+    async getCourierView(tokenHash) {
+      const r = await rpc<Json>('fn_courier_view', { p_token_hash: tokenHash });
+      return { title: r.title as string, buyerFirstName: r.buyer_first_name as string };
     },
 
     async claimIdempotencyKey(userId, key, endpoint, requestHash) {

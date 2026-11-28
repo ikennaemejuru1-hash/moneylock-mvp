@@ -29,6 +29,8 @@ export const TXN_ACTIONS = [
   'PAY_SUCCESS',
   'PAY_FAILURE',
   'DISPATCH',
+  'VERIFY_OTP',
+  'REISSUE_OTP',
 ] as const;
 export type TxnAction = (typeof TXN_ACTIONS)[number];
 
@@ -76,6 +78,11 @@ export function transition(status: TxnStatus, action: TxnAction, actor: Actor): 
       return status === 'PAYMENT_SECURED' && actor.role === 'SELLER'
         ? ok('DISPATCHED')
         : DENIED(status);
+    case 'VERIFY_OTP':
+      // Confirms physical delivery only. Nothing after DELIVERED happens here (Req 8.5).
+      return status === 'DISPATCHED' && actor.role === 'SELLER' ? ok('DELIVERED') : DENIED(status);
+    case 'REISSUE_OTP':
+      return status === 'DISPATCHED' && actor.role === 'BUYER' ? ok(status) : DENIED(status);
   }
 }
 
@@ -84,7 +91,7 @@ export function allowedActions(status: TxnStatus, actor: Actor): TxnAction[] {
 }
 
 export interface NextAction {
-  key: 'PAY' | 'DISPATCH';
+  key: 'PAY' | 'DISPATCH' | 'ENTER_CODE' | 'SHARE_CODE';
   /** Short label for dashboard highlights. */
   label: string;
 }
@@ -94,6 +101,12 @@ export function nextActionFor(status: TxnStatus, role: PartyRole): NextAction | 
   if (status === 'ACCEPTED' && role === 'BUYER') return { key: 'PAY', label: 'Pay now' };
   if (status === 'PAYMENT_SECURED' && role === 'SELLER') {
     return { key: 'DISPATCH', label: 'Mark dispatched' };
+  }
+  if (status === 'DISPATCHED' && role === 'SELLER') {
+    return { key: 'ENTER_CODE', label: 'Enter delivery code' };
+  }
+  if (status === 'DISPATCHED' && role === 'BUYER') {
+    return { key: 'SHARE_CODE', label: 'Share your delivery code' };
   }
   return null;
 }

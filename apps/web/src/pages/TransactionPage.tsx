@@ -14,6 +14,7 @@ import { StatusBadge } from '../components/StatusBadge';
 import { Timeline } from '../components/Timeline';
 import { Button } from '../components/ui/Button';
 import { InputField } from '../components/ui/Field';
+import { BuyerCodeCard, Card, SellerCodeCard } from '../features/delivery/DeliveryCards';
 import { transactionsApi } from '../features/transactions/api';
 import { formatDateTime } from '../features/transactions/labels';
 import { useAccessToken } from '../features/transactions/useAccessToken';
@@ -23,18 +24,6 @@ import { NotFoundPage } from './NotFoundPage';
 
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : 'Something went wrong. Please try again.';
-}
-
-function Card({ title, children }: { title: string; children: React.ReactNode }) {
-  return (
-    <section
-      aria-label={title}
-      className="rounded-2xl bg-white p-5 shadow-card ring-1 ring-ink-100"
-    >
-      <h2 className="text-lg font-semibold text-ink-950">{title}</h2>
-      <div className="mt-3 space-y-3">{children}</div>
-    </section>
-  );
 }
 
 function ShareLinkCard({ token }: { token: string }) {
@@ -277,13 +266,18 @@ export function TransactionPage() {
       </Card>
     );
   } else if (t.status === 'DISPATCHED') {
+    nextAction =
+      t.myRole === 'BUYER' ? (
+        <BuyerCodeCard txn={t} accessToken={accessToken} onUpdated={onUpdated} />
+      ) : (
+        <SellerCodeCard txn={t} accessToken={accessToken} onUpdated={onUpdated} />
+      );
+  } else if (t.status === 'DELIVERED') {
     nextAction = (
-      <Card title="Dispatched">
+      <Card title="Delivered">
         <p className="text-sm text-ink-700">
-          The seller has dispatched the order
-          {t.carrier ? ` with ${t.carrier}` : ''}
-          {t.trackingRef ? ` (tracking ${t.trackingRef})` : ''}. Delivery verification is added in
-          the next release.
+          Delivery was confirmed with the handover code. The simulated payment is still held. It is
+          only released when the buyer inspects the product and gives final acceptance.
         </p>
       </Card>
     );

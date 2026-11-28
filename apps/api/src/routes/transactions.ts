@@ -11,6 +11,7 @@ import type { Env } from '../config/env.js';
 import { decodeCursor, encodeCursor } from '../data/cursor.js';
 import type { DataLayer } from '../data/dataLayer.js';
 import { AppError } from '../lib/errors.js';
+import { encryptOtp, generateOtp } from '../lib/otp.js';
 import { newPaymentReference, newShareToken, newTransactionReference } from '../lib/ids.js';
 import { getAuth, requireAuth } from '../middleware/auth.js';
 import { idempotent } from '../middleware/idempotency.js';
@@ -99,6 +100,7 @@ export function transactionsRouter(deps: { data: DataLayer; env: Env }): Router 
     const updated = await data.markDispatched(id, userId, {
       carrier: body.carrier,
       trackingRef: body.trackingRef,
+      otpCiphertext: encryptOtp(generateOtp(), deps.env.OTP_ENCRYPTION_KEY),
     });
     res.json(toDetail(updated, userId));
   });

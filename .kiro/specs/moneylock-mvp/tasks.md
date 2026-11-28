@@ -42,11 +42,11 @@ Requirement numbers refer to `requirements.md`.
 - [x] 3.3 Tests: only buyer pays, concurrent/duplicate payment → one success, failure keeps `ACCEPTED`, only seller dispatches, no dispatch before payment
 
 ## Phase 4: Delivery OTP and courier link (Req 8–9)
-- [ ] 4.1 OTP generation, AES-256-GCM encryption, expiry, attempt lock, reissue; add `OTP_ENCRYPTION_KEY` to env validation
-- [ ] 4.2 SQL: OTP issue on dispatch, `fn_get_otp_for_check`, `fn_verify_delivery_otp`, `fn_reissue_otp`, `fn_issue_courier_link`
-- [ ] 4.3 API: buyer OTP view (`no-store`), reissue, seller verify, courier link issue/revoke, courier view/verify (rate-limited)
-- [ ] 4.4 Web: buyer handover code card, seller OTP entry, courier page `/d/:token`
-- [ ] 4.5 Tests: **OTP verification moves to `DELIVERED` only (payment stays `SECURED`, no inspection, no completion)**; wrong code counts; lock at 5; expired; reissue invalidates old; courier link scope and expiry; OTP never in logs
+- [x] 4.1 OTP generation, AES-256-GCM encryption, expiry, attempt lock, reissue; add `OTP_ENCRYPTION_KEY` to env validation
+- [x] 4.2 SQL: OTP issue on dispatch, `fn_get_otp_for_check`, `fn_verify_delivery_otp`, `fn_reissue_otp`, `fn_issue_courier_link`
+- [x] 4.3 API: buyer OTP view (`no-store`), reissue, seller verify, courier link issue/revoke, courier view/verify (rate-limited)
+- [x] 4.4 Web: buyer handover code card, seller OTP entry, courier page `/d/:token`
+- [x] 4.5 Tests: **OTP verification moves to `DELIVERED` only (payment stays `SECURED`, no inspection, no completion)**; wrong code counts; lock at 5; expired; reissue invalidates old; courier link scope and expiry; OTP never in logs
 
 ## Phase 5: Inspection, final acceptance, inspection evidence (Req 10, 11, 13)
 - [ ] 5.1 Storage migration: private `evidence` bucket with size and MIME limits

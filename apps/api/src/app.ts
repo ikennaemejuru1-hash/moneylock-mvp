@@ -25,11 +25,20 @@ export interface AppOptions {
   rateLimit?: RateLimitConfig;
   /** Overrides the /share/* limiter (60 per minute by default). Tests lower it. */
   shareRateLimit?: RateLimitConfig;
+  /** Overrides the /courier/* limiter (20 per minute by default). Tests lower it. */
+  courierRateLimit?: RateLimitConfig;
   /** Defaults to the Supabase-backed implementation. Tests inject an in-memory fake. */
   data?: DataLayer;
 }
 
-export function createApp({ env, logger, rateLimit, shareRateLimit, data }: AppOptions): Express {
+export function createApp({
+  env,
+  logger,
+  rateLimit,
+  shareRateLimit,
+  courierRateLimit,
+  data,
+}: AppOptions): Express {
   const log = logger ?? createLogger(env);
   const app = express();
 
@@ -66,6 +75,7 @@ export function createApp({ env, logger, rateLimit, shareRateLimit, data }: AppO
       env,
       data: data ?? createSupabaseDataLayer(createSupabaseAdminClient(env)),
       shareRateLimit,
+      courierRateLimit,
     }),
   );
 

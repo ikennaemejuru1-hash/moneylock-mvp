@@ -8,6 +8,7 @@ import { RequireAuth } from '../auth/RequireAuth';
 import { SiteLayout } from '../components/layout/SiteLayout';
 import { RouteErrorPage } from '../pages/RouteErrorPage';
 import { DashboardPage } from '../pages/DashboardPage';
+import { CourierPage } from '../pages/CourierPage';
 import { HomePage } from '../pages/HomePage';
 import { SignInPage } from '../pages/SignInPage';
 import { SignUpPage } from '../pages/SignUpPage';
@@ -35,6 +36,7 @@ export const routes: RouteObject[] = [
         ],
       },
       { path: 't/:token', element: <SharePage /> },
+      { path: 'd/:token', element: <CourierPage /> },
       { path: '*', element: <NotFoundPage /> },
     ],
   },

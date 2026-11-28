@@ -1,4 +1,5 @@
 import {
+  OTP_MAX_ATTEMPTS,
   nextActionFor,
   type PartyRole,
   type TransactionDetail,
@@ -45,7 +46,15 @@ export function toDetail(rec: TransactionRecord, userId: string): TransactionDet
     acceptedAt: rec.acceptedAt,
     paidAt: rec.paidAt,
     dispatchedAt: rec.dispatchedAt,
+    deliveredAt: rec.deliveredAt,
     cancelledAt: rec.cancelledAt,
+    deliveryCode: rec.deliveryCode
+      ? {
+          ...rec.deliveryCode,
+          attemptsRemaining: Math.max(OTP_MAX_ATTEMPTS - rec.deliveryCode.failedAttempts, 0),
+        }
+      : null,
+    courierLink: rec.courierLink,
     payment: rec.payment,
     failedPaymentAttempts: rec.failedPaymentAttempts,
     timeline: rec.timeline,

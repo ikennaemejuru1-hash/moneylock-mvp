@@ -17,3 +17,8 @@ export const SIMULATION_NOTICE =
 
 export const PRODUCT_DISCLAIMER =
   'MoneyLock is an escrow-style transaction-protection workflow. It is not a licensed escrow service and does not hold customer funds.';
+
+/** Delivery handover code (design section 6). */
+export const OTP_LENGTH = 6;
+export const OTP_MAX_ATTEMPTS = 5;
+export const OTP_TTL_DAYS = 7;

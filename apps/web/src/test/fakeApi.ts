@@ -26,6 +26,8 @@ interface Txn {
   payments: { reference: string; status: 'FAILED' | 'SECURED'; createdAt: string }[];
   carrier: string | null;
   trackingRef: string | null;
+  otp: { code: string; issuedAt: string; failed: number } | null;
+  courierToken: string | null;
   timeline: TransactionDetail['timeline'];
   updatedAt: string;
 }
@@ -81,6 +83,19 @@ export function installFakeApi(users: FakeApiUser[]) {
       acceptedAt: null,
       paidAt: null,
       dispatchedAt: null,
+      deliveredAt: null,
+      deliveryCode: t.otp
+        ? {
+            issuedAt: t.otp.issuedAt,
+            expiresAt: '2026-02-01T00:00:00.000Z',
+            failedAttempts: t.otp.failed,
+            attemptsRemaining: 5 - t.otp.failed,
+            locked: t.otp.failed >= 5,
+            expired: false,
+          }
+        : null,
+      courierLink:
+        t.sellerId === userId && t.courierToken ? { expiresAt: '2026-02-01T00:00:00.000Z' } : null,
       cancelledAt: null,
       payment: payment
         ? {
@@ -144,6 +159,39 @@ export function installFakeApi(users: FakeApiUser[]) {
       );
     }
 
+    if (method === 'GET' && (m = /^\/courier\/([^/]+)$/.exec(path))) {
+      const t = [...txns.values()].find(
+        (x) => x.courierToken === m![1] && x.status === 'DISPATCHED',
+      );
+      if (!t) return Promise.resolve(error(410, 'LINK_EXPIRED', 'This link is no longer active.'));
+      return Promise.resolve(
+        json(200, { title: t.body.title, buyerFirstName: (nameOf(t.buyerId) ?? '').split(' ')[0] }),
+      );
+    }
+    if (method === 'POST' && (m = /^\/courier\/([^/]+)\/verify$/.exec(path))) {
+      const t = [...txns.values()].find(
+        (x) => x.courierToken === m![1] && x.status === 'DISPATCHED',
+      );
+      if (!t?.otp)
+        return Promise.resolve(error(410, 'LINK_EXPIRED', 'This link is no longer active.'));
+      if ((body as { otp: string }).otp !== t.otp.code) {
+        t.otp.failed += 1;
+        return Promise.resolve(
+          error(
+            422,
+            'OTP_INCORRECT',
+            `That code is not correct. ${String(5 - t.otp.failed)} attempts left.`,
+          ),
+        );
+      }
+      const from = t.status;
+      t.status = 'DELIVERED';
+      t.otp = null;
+      t.courierToken = null;
+      log(t, 'DELIVERY_VERIFIED', from, null);
+      return Promise.resolve(json(200, { delivered: true }));
+    }
+
     const u = need();
     if (!u) return Promise.resolve(error(401, 'UNAUTHENTICATED', 'Sign in to continue.'));
 
@@ -174,6 +222,8 @@ export function installFakeApi(users: FakeApiUser[]) {
         payments: [],
         carrier: null,
         trackingRef: null,
+        otp: null,
+        courierToken: null,
         timeline: [],
         updatedAt: now(),
       };
@@ -189,6 +239,77 @@ export function installFakeApi(users: FakeApiUser[]) {
         .filter((t) => !status || t.status === status)
         .map((t) => detail(t, u.id));
       return Promise.resolve(json(200, { items, nextCursor: null }));
+    }
+    if (
+      (m =
+        /^\/transactions\/([^/]+)\/(delivery\/otp\/reissue|delivery\/otp|delivery\/verify|courier-link)$/.exec(
+          path,
+        ))
+    ) {
+      const t = txns.get(m[1]!);
+      if (!t || (t.buyerId !== u.id && t.sellerId !== u.id)) {
+        return Promise.resolve(error(404, 'NOT_FOUND', 'The requested resource was not found.'));
+      }
+      const op = m[2]!;
+      const isBuyer = t.buyerId === u.id;
+      if (t.status !== 'DISPATCHED' || !t.otp) {
+        return Promise.resolve(error(409, 'INVALID_TRANSITION', 'Not available.'));
+      }
+      if (op === 'delivery/otp' && method === 'GET') {
+        if (!isBuyer) return Promise.resolve(error(403, 'FORBIDDEN', 'Not allowed.'));
+        return Promise.resolve(
+          json(200, {
+            code: t.otp.code,
+            issuedAt: t.otp.issuedAt,
+            expiresAt: '2026-02-01T00:00:00.000Z',
+            attemptsRemaining: 5 - t.otp.failed,
+            locked: t.otp.failed >= 5,
+            expired: false,
+          }),
+        );
+      }
+      if (op === 'delivery/otp/reissue') {
+        t.otp = { code: '739104', issuedAt: now(), failed: 0 };
+        log(t, 'OTP_REISSUED', t.status, 'BUYER');
+        return Promise.resolve(json(200, detail(t, u.id)));
+      }
+      if (op === 'delivery/verify') {
+        if (t.otp.failed >= 5) {
+          return Promise.resolve(error(422, 'OTP_LOCKED', 'Too many incorrect attempts.'));
+        }
+        if ((body as { otp: string }).otp !== t.otp.code) {
+          t.otp.failed += 1;
+          const left = 5 - t.otp.failed;
+          return Promise.resolve(
+            left === 0
+              ? error(422, 'OTP_LOCKED', 'Too many incorrect attempts.')
+              : error(
+                  422,
+                  'OTP_INCORRECT',
+                  `That code is not correct. ${String(left)} attempts left.`,
+                ),
+          );
+        }
+        const r = act(t, u.id, 'VERIFY_OTP');
+        if (!r.ok) return Promise.resolve(error(403, 'FORBIDDEN', 'Not allowed.'));
+        const from = t.status;
+        t.status = r.next;
+        t.otp = null;
+        t.courierToken = null;
+        log(t, 'DELIVERY_VERIFIED', from, 'SELLER');
+        return Promise.resolve(json(200, detail(t, u.id)));
+      }
+      if (op === 'courier-link') {
+        if (isBuyer) return Promise.resolve(error(403, 'FORBIDDEN', 'Not allowed.'));
+        if (method === 'DELETE') {
+          t.courierToken = null;
+          return Promise.resolve(json(200, detail(t, u.id)));
+        }
+        t.courierToken = 'C'.repeat(43);
+        return Promise.resolve(
+          json(201, { token: t.courierToken, expiresAt: '2026-02-01T00:00:00.000Z' }),
+        );
+      }
     }
     if ((m = /^\/transactions\/([^/]+)(?:\/(cancel|payment|dispatch))?$/.exec(path))) {
       const t = txns.get(m[1]!);
@@ -224,6 +345,7 @@ export function installFakeApi(users: FakeApiUser[]) {
         const b = body as { carrier?: string; trackingRef?: string };
         t.carrier = b.carrier ?? null;
         t.trackingRef = b.trackingRef ?? null;
+        t.otp = { code: '482913', issuedAt: now(), failed: 0 };
         log(t, 'DISPATCHED', from, 'SELLER');
       }
       return Promise.resolve(json(200, detail(t, u.id)));

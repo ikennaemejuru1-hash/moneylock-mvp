@@ -531,3 +531,15 @@ CI (GitHub Actions): install → secret-pattern check → lint → typecheck →
 - **Routes:** `/dashboard` stays as the signed-in landing page. It shows the Buying tab, and `/app/buying` and `/app/selling` select the tab. Other routes follow section 12 (`/app/transactions/new`, `/app/transactions/:id`, `/t/:token`).
 - **Shared state machine** covers the Phase 2 and 3 actions (`ACCEPT`, `DECLINE`, `CANCEL`, `PAY_SUCCESS`, `PAY_FAILURE`, `DISPATCH`). Later phases extend it. `apps/api/test/workflow.contract.test.ts` runs every (status, action, actor) combination through both the in-memory fake and the real SQL (pglite) and compares the outcome with `transition()`.
 - **Test strategy:** the workflow API tests run twice, against the in-memory `FakeDataLayer` and against the production Supabase data layer wired to pglite through an `rpc` shim (`test/pgDataLayer.ts`), so the fake cannot drift from the SQL.
+
+## 15. Implementation notes and deviations (Phase 4)
+
+- **Dispatch issues the OTP in the same SQL function.** `fn_mark_dispatched` gained a fifth argument, the AES-256-GCM ciphertext produced by the API (`iv.tag.ciphertext`, base64url). The old four-argument function was dropped. The key never enters the database.
+- **A wrong code is a result, not an exception.** `fn_verify_delivery_otp` returns `{outcome: OK | INCORRECT | LOCKED, attempts_remaining}` for wrong codes, because raising would roll back the attempt counter. The API turns `INCORRECT` and `LOCKED` into `422 OTP_INCORRECT` and `422 OTP_LOCKED`. Already locked, expired, stale (reissued meanwhile) and not-`DISPATCHED` cases do raise (`OTP_LOCKED`, `410 OTP_EXPIRED`, `409 INVALID_TRANSITION`).
+- **One verify function serves seller and courier.** Seller: `p_actor` is the seller, `p_token_hash` is null. Courier: `p_token_hash` set, `p_actor` null, audit actor type `COURIER_LINK`. Both paths share one counter on `delivery_otps`.
+- **Read helpers:** `fn_get_otp_for_check(txn, actor, role)` serves the buyer's code view (role `BUYER`) and the seller's verification (role `SELLER`). `fn_get_otp_for_courier(hash)` and `fn_courier_view(hash)` use the helper `courier_txn(hash)`: unknown token is `404`; revoked, used, expired or transaction not `DISPATCHED` is `410 LINK_EXPIRED`.
+- **Courier link response** returns the raw `token` and `expiresAt`, not a URL. The web app builds `https://<origin>/d/<token>` so the API does not need to know the public web origin. Only `sha256(token)` is stored.
+- **Transaction detail** gained `deliveredAt`, `deliveryCode` (state and attempts, never the code) and `courierLink` (seller only, expiry of the active link).
+- **State machine** gained `VERIFY_OTP` (seller, `DISPATCHED` to `DELIVERED`) and `REISSUE_OTP` (buyer, `DISPATCHED`). The courier is not a party, so the courier path is tested separately.
+- **Audit actions added:** `OTP_ATTEMPT_FAILED`, `OTP_LOCKED`, `OTP_REISSUED`, `COURIER_LINK_ISSUED`, `COURIER_LINK_REVOKED`, `DELIVERY_VERIFIED`. None carry a code or token in metadata.
+- **Courier rate limit** is 20 per minute per IP on `/courier/*`, injectable as `courierRateLimit` in `createApp` for tests.

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { CURRENCY } from './constants.js';
+import { CURRENCY, OTP_LENGTH } from './constants.js';
 import { MAX_AMOUNT_KOBO, MIN_AMOUNT_KOBO } from './money.js';
 import { PARTY_ROLES, TXN_STATUSES } from './stateMachine.js';
 
@@ -58,6 +58,10 @@ export const dispatchBodySchema = z.strictObject({
   trackingRef: z.string().trim().max(80, 'Must be at most 80 characters').optional(),
 });
 
+export const otpBodySchema = z.strictObject({
+  otp: z.string().regex(new RegExp(`^\\d{${OTP_LENGTH}}$`), `Enter the ${OTP_LENGTH}-digit code`),
+});
+
 export const MAX_PAGE_SIZE = 50;
 export const DEFAULT_PAGE_SIZE = 20;
 export const listTransactionsQuerySchema = z.strictObject({
@@ -109,6 +113,44 @@ export const paymentSchema = z.object({
 });
 export type Payment = z.infer<typeof paymentSchema>;
 
+/** State of the delivery code. Never contains the code itself. */
+export const deliveryCodeStateSchema = z.object({
+  issuedAt: z.string(),
+  expiresAt: z.string(),
+  failedAttempts: z.number().int(),
+  attemptsRemaining: z.number().int(),
+  locked: z.boolean(),
+  expired: z.boolean(),
+});
+export type DeliveryCodeState = z.infer<typeof deliveryCodeStateSchema>;
+
+/** Returned to the buyer only, with Cache-Control: no-store. */
+export const deliveryOtpResponseSchema = z.object({
+  code: z.string().regex(/^\d{6}$/),
+  issuedAt: z.string(),
+  expiresAt: z.string(),
+  attemptsRemaining: z.number().int(),
+  locked: z.boolean(),
+  expired: z.boolean(),
+});
+export type DeliveryOtpResponse = z.infer<typeof deliveryOtpResponseSchema>;
+
+/** The link token is returned once, when it is issued. Only its hash is stored. */
+export const courierLinkIssuedSchema = z.object({
+  token: shareTokenSchema,
+  expiresAt: z.string(),
+});
+export type CourierLinkIssued = z.infer<typeof courierLinkIssuedSchema>;
+
+/** All a courier may see (Req 9.3). */
+export const courierViewSchema = z.object({
+  title: z.string(),
+  buyerFirstName: z.string(),
+});
+export type CourierView = z.infer<typeof courierViewSchema>;
+
+export const courierVerifyResponseSchema = z.object({ delivered: z.literal(true) });
+
 export const transactionDetailSchema = transactionSummarySchema.extend({
   description: z.string(),
   deliveryMethod: deliveryMethodSchema,
@@ -127,6 +169,11 @@ export const transactionDetailSchema = transactionSummarySchema.extend({
   paidAt: z.string().nullable(),
   dispatchedAt: z.string().nullable(),
   cancelledAt: z.string().nullable(),
+  deliveredAt: z.string().nullable(),
+  /** Null once the code is used or before dispatch. */
+  deliveryCode: deliveryCodeStateSchema.nullable(),
+  /** Seller only: the active courier link, if any. */
+  courierLink: z.object({ expiresAt: z.string() }).nullable(),
   payment: paymentSchema.nullable(),
   failedPaymentAttempts: z.number().int(),
   timeline: z.array(timelineEventSchema),

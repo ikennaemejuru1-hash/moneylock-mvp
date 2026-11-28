@@ -21,6 +21,10 @@ export interface Harness {
   addUser(name: string): Promise<TestUser>;
   /** Makes stored idempotency keys look `hours` older. */
   ageIdempotencyKeys(hours: number): Promise<void>;
+  /** Makes the delivery code or courier link of a transaction look expired. */
+  expire(txnId: string, what: 'otp' | 'courier'): Promise<void>;
+  /** The stored (encrypted) delivery code, or null. */
+  storedOtp(txnId: string): Promise<string | null>;
   close(): Promise<void>;
 }
 
@@ -33,6 +37,7 @@ function buildApp(data: DataLayer, shareLimit = SHARE_LIMIT): Express {
     data,
     rateLimit: { windowMs: 60_000, limit: 100_000 },
     shareRateLimit: shareLimit,
+    courierRateLimit: { windowMs: 60_000, limit: 100_000 },
   });
 }
 
@@ -47,6 +52,12 @@ export function createFakeHarness(shareLimit = SHARE_LIMIT): Harness {
       return Promise.resolve({ id, token: fake.addUser(id, { fullName: name }).token });
     },
     ageIdempotencyKeys: (hours) => fake.ageIdempotencyKeys(hours),
+    expire(txnId, what) {
+      if (what === 'otp') fake.expireOtp(txnId);
+      else fake.expireCourierLink(txnId);
+      return Promise.resolve();
+    },
+    storedOtp: (txnId) => Promise.resolve(fake.storedOtpCiphertext(txnId)),
     close: () => Promise.resolve(),
   };
 }
@@ -63,6 +74,20 @@ export async function createPgHarness(shareLimit = SHARE_LIMIT): Promise<Harness
         `update public.idempotency_keys set created_at = created_at - make_interval(hours => $1)`,
         [hours],
       );
+    },
+    async expire(txnId, what) {
+      const table = what === 'otp' ? 'delivery_otps' : 'courier_links';
+      await pg.db.query(
+        `update public.${table} set expires_at = now() - interval '1 minute' where transaction_id = $1`,
+        [txnId],
+      );
+    },
+    async storedOtp(txnId) {
+      const r = await pg.db.query<{ c: string }>(
+        `select code_ciphertext as c from public.delivery_otps where transaction_id = $1`,
+        [txnId],
+      );
+      return r.rows[0]?.c ?? null;
     },
     close: () => pg.db.close(),
   };

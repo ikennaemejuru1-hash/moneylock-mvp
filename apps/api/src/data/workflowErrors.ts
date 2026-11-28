@@ -11,6 +11,12 @@ const WORKFLOW_ERRORS = {
   INVALID_TRANSITION: [409, 'This action is not available in the current state.'],
   ALREADY_ACCEPTED: [409, 'This transaction has already been accepted.'],
   PAYMENT_ALREADY_SECURED: [409, 'Payment has already been secured for this transaction.'],
+  OTP_EXPIRED: [410, 'This delivery code has expired. Ask the buyer for a new one.'],
+  LINK_EXPIRED: [410, 'This link is no longer active.'],
+  OTP_LOCKED: [
+    422,
+    'Too many incorrect attempts. The buyer must issue a new delivery code to continue.',
+  ],
   BAD_REQUEST: [400, 'The request could not be processed.'],
 } as const satisfies Record<string, readonly [number, string]>;
 

@@ -113,7 +113,7 @@ describe('audit logging', () => {
       buyer,
       `SIM-S${counter}`,
     ]);
-    await sql(`select public.fn_mark_dispatched($1, $2, 'GIG', 'T1')`, [t.id, seller]);
+    await sql(`select public.fn_mark_dispatched($1, $2, 'GIG', 'T1', 'ct')`, [t.id, seller]);
     const log = await audit(t.id);
     expect(
       log.map((a) => [a.action, a.actor_id, a.actor_party_role, a.from_status, a.to_status]),
@@ -160,7 +160,7 @@ describe('audit logging', () => {
       buyer,
       `SIM-M${counter}`,
     ]);
-    await sql(`select public.fn_mark_dispatched($1, $2, null, null)`, [t.id, seller]);
+    await sql(`select public.fn_mark_dispatched($1, $2, null, null, 'ct')`, [t.id, seller]);
     const text = JSON.stringify(await audit(t.id));
     expect(text).not.toContain(t.token);
   });
@@ -324,5 +324,180 @@ describe('reads', () => {
       [t.id, seller],
     );
     expect(r[0]!.r.timeline.map((e) => e.action)).toEqual(['TRANSACTION_CREATED']);
+  });
+});
+
+describe('delivery OTP functions (phase 4)', () => {
+  async function dispatched(ciphertext = 'ct-1') {
+    const t = await createTxn();
+    await sql(`select public.fn_accept_transaction($1, $2)`, [t.token, buyer]);
+    await sql(`select public.fn_simulate_payment($1, $2, 'SUCCESS', $3)`, [
+      t.id,
+      buyer,
+      `SIM-${t.token}`,
+    ]);
+    await sql(`select public.fn_mark_dispatched($1, $2, null, null, $3)`, [
+      t.id,
+      seller,
+      ciphertext,
+    ]);
+    return t;
+  }
+
+  async function issuedAt(txn: string) {
+    const r = await sql<{ r: { issued_at: string } }>(
+      `select public.fn_get_otp_for_check($1, $2, 'SELLER') as r`,
+      [txn, seller],
+    );
+    return r[0]!.r.issued_at;
+  }
+
+  async function verify(txn: string, issued: string, matched: boolean) {
+    const r = await sql<{ r: { outcome: string; attempts_remaining: number } }>(
+      `select public.fn_verify_delivery_otp($1, $2, null, $3, $4) as r`,
+      [txn, seller, issued, matched],
+    );
+    return r[0]!.r;
+  }
+
+  it('dispatch stores the ciphertext and a 7-day expiry in the same step', async () => {
+    const t = await dispatched('sealed-code');
+    const rows = await sql<{ code_ciphertext: string; days: number }>(
+      `select code_ciphertext, round(extract(epoch from expires_at - now()) / 86400)::int as days
+         from public.delivery_otps where transaction_id = $1`,
+      [t.id],
+    );
+    expect(rows[0]).toMatchObject({ code_ciphertext: 'sealed-code', days: 7 });
+    const log = await audit(t.id);
+    expect(JSON.stringify(log)).not.toContain('sealed-code');
+  });
+
+  it('dispatch without a ciphertext fails and leaves the transaction PAYMENT_SECURED', async () => {
+    const t = await createTxn();
+    await sql(`select public.fn_accept_transaction($1, $2)`, [t.token, buyer]);
+    await sql(`select public.fn_simulate_payment($1, $2, 'SUCCESS', $3)`, [
+      t.id,
+      buyer,
+      `SIM-${t.token}`,
+    ]);
+    await expect(
+      sql(`select public.fn_mark_dispatched($1, $2, null, null, '')`, [t.id, seller]),
+    ).rejects.toThrow(/ML:BAD_REQUEST/);
+    const r = await sql<{ status: string }>(
+      `select status from public.transactions where id = $1`,
+      [t.id],
+    );
+    expect(r[0]?.status).toBe('PAYMENT_SECURED');
+  });
+
+  it('a correct code only moves to DELIVERED: payment stays SECURED', async () => {
+    const t = await dispatched();
+    const r = await verify(t.id, await issuedAt(t.id), true);
+    expect(r.outcome).toBe('OK');
+    const txn = await sql<{
+      status: string;
+      inspection_result: string | null;
+      completed_at: string | null;
+    }>(`select status, inspection_result, completed_at from public.transactions where id = $1`, [
+      t.id,
+    ]);
+    expect(txn[0]).toEqual({ status: 'DELIVERED', inspection_result: null, completed_at: null });
+    const pay = await sql<{ status: string; released_at: string | null }>(
+      `select status, released_at from public.simulated_payments where transaction_id = $1`,
+      [t.id],
+    );
+    expect(pay[0]).toEqual({ status: 'SECURED', released_at: null });
+    const log = await audit(t.id);
+    expect(log.at(-1)).toMatchObject({ action: 'DELIVERY_VERIFIED', actor_party_role: 'SELLER' });
+  });
+
+  it('wrong codes persist the attempt count (not rolled back) and lock at 5', async () => {
+    const t = await dispatched();
+    const issued = await issuedAt(t.id);
+    for (let i = 1; i <= 4; i += 1) {
+      expect(await verify(t.id, issued, false)).toEqual({
+        outcome: 'INCORRECT',
+        attempts_remaining: 5 - i,
+      });
+    }
+    expect(await verify(t.id, issued, false)).toEqual({ outcome: 'LOCKED', attempts_remaining: 0 });
+    await expect(verify(t.id, issued, true)).rejects.toThrow(/ML:OTP_LOCKED/);
+    const r = await sql<{ failed_attempts: number; locked_at: string | null }>(
+      `select failed_attempts, locked_at from public.delivery_otps where transaction_id = $1`,
+      [t.id],
+    );
+    expect(r[0]?.failed_attempts).toBe(5);
+    expect(r[0]?.locked_at).not.toBeNull();
+  });
+
+  it('a verdict computed against a reissued code is rejected as stale', async () => {
+    const t = await dispatched();
+    const stale = await issuedAt(t.id);
+    await sql(`select public.fn_reissue_otp($1, $2, 'ct-2')`, [t.id, buyer]);
+    await expect(verify(t.id, stale, true)).rejects.toThrow(/ML:INVALID_TRANSITION/);
+    const fresh = await issuedAt(t.id);
+    expect(fresh).not.toBe(stale);
+    expect((await verify(t.id, fresh, true)).outcome).toBe('OK');
+  });
+
+  it('actor checks use IS DISTINCT FROM: a stranger gets NOT_FOUND, never a crash', async () => {
+    const t = await dispatched();
+    const issued = await issuedAt(t.id);
+    await expect(
+      sql(`select public.fn_verify_delivery_otp($1, $2, null, $3, true)`, [t.id, other, issued]),
+    ).rejects.toThrow(/ML:NOT_FOUND/);
+    await expect(
+      sql(`select public.fn_verify_delivery_otp($1, null, null, $2, true)`, [t.id, issued]),
+    ).rejects.toThrow(/ML:NOT_FOUND/);
+    await expect(sql(`select public.fn_reissue_otp($1, $2, 'x')`, [t.id, seller])).rejects.toThrow(
+      /ML:FORBIDDEN/,
+    );
+    await expect(
+      sql(`select public.fn_get_otp_for_check($1, $2, 'BUYER')`, [t.id, other]),
+    ).rejects.toThrow(/ML:NOT_FOUND/);
+  });
+
+  it('the new mutating functions lock the transaction row and only service_role can run them', async () => {
+    const rows = await sql<{ proname: string; prosrc: string }>(
+      `select proname, prosrc from pg_proc
+        where pronamespace = 'public'::regnamespace
+          and proname in ('fn_reissue_otp','fn_verify_delivery_otp','fn_issue_courier_link','fn_revoke_courier_link')`,
+    );
+    expect(rows).toHaveLength(4);
+    for (const r of rows) expect(r.prosrc, r.proname).toMatch(/for update/i);
+
+    const t = await dispatched();
+    const calls = [
+      `select public.fn_get_otp_for_check('${t.id}', '${buyer}', 'BUYER')`,
+      `select public.fn_get_otp_for_courier('x')`,
+      `select public.fn_courier_view('x')`,
+      `select public.courier_txn('x')`,
+    ];
+    for (const role of ['anon', 'authenticated']) {
+      await db.exec(`set role ${role}`);
+      try {
+        for (const call of calls)
+          await expect(db.query(call), call).rejects.toThrow(/permission denied/i);
+      } finally {
+        await db.exec('reset role');
+      }
+    }
+  });
+
+  it('delivery_otps and courier_links have no client policies or grants', async () => {
+    const t = await dispatched();
+    for (const role of ['anon', 'authenticated']) {
+      await db.exec(`set role ${role}`);
+      try {
+        await expect(
+          db.query(`select * from public.delivery_otps where transaction_id = '${t.id}'`),
+        ).rejects.toThrow(/permission denied/i);
+        await expect(db.query(`select * from public.courier_links`)).rejects.toThrow(
+          /permission denied/i,
+        );
+      } finally {
+        await db.exec('reset role');
+      }
+    }
   });
 });

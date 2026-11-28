@@ -7,11 +7,14 @@ import type {
   ListTransactionsInput,
   ListTransactionsResult,
   NewTransactionInput,
+  OtpCheck,
   PaymentRecord,
   Profile,
   TimelineRecord,
   TransactionRecord,
   TransactionSummaryRecord,
+  VerifyOtpInput,
+  VerifyOtpResult,
 } from '../src/data/dataLayer.js';
 import { workflowError } from '../src/data/workflowErrors.js';
 
@@ -41,10 +44,30 @@ interface StoredTxn {
   acceptedAt: string | null;
   paidAt: string | null;
   dispatchedAt: string | null;
+  deliveredAt: string | null;
   cancelledAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
+
+interface StoredOtp {
+  ciphertext: string;
+  issuedAt: string;
+  expiresAtMs: number;
+  failedAttempts: number;
+  locked: boolean;
+  consumed: boolean;
+}
+
+interface StoredLink {
+  transactionId: string;
+  tokenHash: string;
+  expiresAtMs: number;
+  revoked: boolean;
+  used: boolean;
+}
+
+const WEEK_MS = 7 * 24 * 3_600_000;
 
 interface StoredAudit extends TimelineRecord {
   transactionId: string;
@@ -71,6 +94,8 @@ export class FakeDataLayer implements DataLayer {
   private readonly txns = new Map<string, StoredTxn>();
   private readonly payments = new Map<string, (PaymentRecord & { id: string })[]>();
   private readonly audit: StoredAudit[] = [];
+  private readonly otps = new Map<string, StoredOtp>();
+  private readonly links: StoredLink[] = [];
   private readonly idempotency = new Map<string, StoredIdempotency>();
   private clock = Date.parse('2026-01-01T00:00:00.000Z');
 
@@ -78,6 +103,20 @@ export class FakeDataLayer implements DataLayer {
   ageIdempotencyKeys(hours: number): Promise<void> {
     for (const row of this.idempotency.values()) row.createdAt -= hours * 3_600_000;
     return Promise.resolve();
+  }
+
+  /** Test hooks: make the code or the courier link expire. */
+  expireOtp(txnId: string): void {
+    const o = this.otps.get(txnId);
+    if (o) o.expiresAtMs = Date.now() - 1000;
+  }
+
+  expireCourierLink(txnId: string): void {
+    for (const l of this.links) if (l.transactionId === txnId) l.expiresAtMs = Date.now() - 1000;
+  }
+
+  storedOtpCiphertext(txnId: string): string | null {
+    return this.otps.get(txnId)?.ciphertext ?? null;
   }
 
   private now(): string {
@@ -145,6 +184,29 @@ export class FakeDataLayer implements DataLayer {
     };
   }
 
+  private codeState(t: StoredTxn): TransactionRecord['deliveryCode'] {
+    const o = this.otps.get(t.id);
+    if (!o || o.consumed) return null;
+    return {
+      issuedAt: o.issuedAt,
+      expiresAt: new Date(o.expiresAtMs).toISOString(),
+      failedAttempts: o.failedAttempts,
+      locked: o.locked,
+      expired: o.expiresAtMs <= Date.now(),
+    };
+  }
+
+  private activeLink(t: StoredTxn): StoredLink | undefined {
+    return this.links.find(
+      (l) => l.transactionId === t.id && !l.revoked && !l.used && l.expiresAtMs > Date.now(),
+    );
+  }
+
+  private linkState(t: StoredTxn, actorId: string): TransactionRecord['courierLink'] {
+    const l = t.sellerId === actorId ? this.activeLink(t) : undefined;
+    return l ? { expiresAt: new Date(l.expiresAtMs).toISOString() } : null;
+  }
+
   private view(t: StoredTxn, actorId: string): TransactionRecord {
     const list = this.payments.get(t.id) ?? [];
     const best = [...list].sort(
@@ -164,7 +226,10 @@ export class FakeDataLayer implements DataLayer {
       acceptedAt: t.acceptedAt,
       paidAt: t.paidAt,
       dispatchedAt: t.dispatchedAt,
+      deliveredAt: t.deliveredAt,
       cancelledAt: t.cancelledAt,
+      deliveryCode: this.codeState(t),
+      courierLink: this.linkState(t, actorId),
       payment: best
         ? {
             reference: best.reference,
@@ -212,6 +277,7 @@ export class FakeDataLayer implements DataLayer {
       acceptedAt: null,
       paidAt: null,
       dispatchedAt: null,
+      deliveredAt: null,
       cancelledAt: null,
       createdAt: at,
       updatedAt: at,
@@ -344,7 +410,7 @@ export class FakeDataLayer implements DataLayer {
   markDispatched(
     txnId: string,
     actorId: string,
-    input: { carrier: string | undefined; trackingRef: string | undefined },
+    input: { carrier: string | undefined; trackingRef: string | undefined; otpCiphertext: string },
   ): Promise<TransactionRecord> {
     return this.run(() => {
       const t = this.lock(txnId, actorId);
@@ -354,7 +420,182 @@ export class FakeDataLayer implements DataLayer {
       t.carrier = input.carrier ? input.carrier : null;
       t.trackingRef = input.trackingRef ? input.trackingRef : null;
       t.dispatchedAt = t.updatedAt = this.now();
+      this.otps.set(t.id, {
+        ciphertext: input.otpCiphertext,
+        issuedAt: this.now(),
+        expiresAtMs: Date.now() + WEEK_MS,
+        failedAttempts: 0,
+        locked: false,
+        consumed: false,
+      });
       this.log(t, actorId, 'SELLER', 'DISPATCHED', 'PAYMENT_SECURED', 'DISPATCHED');
+      return this.view(t, actorId);
+    });
+  }
+
+  private otpCheck(t: StoredTxn, o: StoredOtp): OtpCheck {
+    return {
+      txnId: t.id,
+      ciphertext: o.ciphertext,
+      issuedAt: o.issuedAt,
+      expiresAt: new Date(o.expiresAtMs).toISOString(),
+      failedAttempts: o.failedAttempts,
+      locked: o.locked,
+    };
+  }
+
+  getOtpForCheck(txnId: string, actorId: string, role: PartyRole): Promise<OtpCheck> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (this.partyOf(t, actorId) !== role) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DISPATCHED') throw workflowError('INVALID_TRANSITION');
+      const o = this.otps.get(t.id);
+      if (!o || o.consumed) throw workflowError('INVALID_TRANSITION');
+      return this.otpCheck(t, o);
+    });
+  }
+
+  /** Same rules as the SQL helper courier_txn. */
+  private courierTxn(tokenHash: string): { t: StoredTxn; link: StoredLink } {
+    const link = this.links.find((l) => l.tokenHash === tokenHash);
+    if (!link) throw workflowError('NOT_FOUND');
+    const t = this.txns.get(link.transactionId);
+    if (!t) throw workflowError('NOT_FOUND');
+    if (link.revoked || link.used || link.expiresAtMs <= Date.now() || t.status !== 'DISPATCHED') {
+      throw workflowError('LINK_EXPIRED');
+    }
+    return { t, link };
+  }
+
+  getOtpForCourier(tokenHash: string): Promise<OtpCheck> {
+    return this.run(() => {
+      const { t } = this.courierTxn(tokenHash);
+      const o = this.otps.get(t.id);
+      if (!o || o.consumed) throw workflowError('LINK_EXPIRED');
+      return this.otpCheck(t, o);
+    });
+  }
+
+  getCourierView(tokenHash: string): Promise<{ title: string; buyerFirstName: string }> {
+    return this.run(() => {
+      const { t } = this.courierTxn(tokenHash);
+      return { title: t.title, buyerFirstName: (this.nameOf(t.buyerId) ?? '').split(' ')[0] ?? '' };
+    });
+  }
+
+  verifyDeliveryOtp(input: VerifyOtpInput): Promise<VerifyOtpResult> {
+    return this.run(() => {
+      const t = this.txns.get(input.txnId);
+      if (!t) throw workflowError('NOT_FOUND');
+      const courier = input.tokenHash !== null;
+      if (courier) {
+        const link = this.links.find(
+          (l) => l.tokenHash === input.tokenHash && l.transactionId === t.id,
+        );
+        if (!link) throw workflowError('NOT_FOUND');
+        if (
+          link.revoked ||
+          link.used ||
+          link.expiresAtMs <= Date.now() ||
+          t.status !== 'DISPATCHED'
+        ) {
+          throw workflowError('LINK_EXPIRED');
+        }
+      } else {
+        if (input.actorId === null || this.partyOf(t, input.actorId) === null) {
+          throw workflowError('NOT_FOUND');
+        }
+        if (t.sellerId !== input.actorId) throw workflowError('FORBIDDEN');
+        if (t.status !== 'DISPATCHED') throw workflowError('INVALID_TRANSITION');
+      }
+      const o = this.otps.get(t.id);
+      if (!o || o.consumed || o.issuedAt !== input.issuedAt) {
+        throw workflowError('INVALID_TRANSITION');
+      }
+      if (o.locked) throw workflowError('OTP_LOCKED');
+      if (o.expiresAtMs <= Date.now()) throw workflowError('OTP_EXPIRED');
+
+      const who = courier ? null : 'SELLER';
+      if (!input.matched) {
+        o.failedAttempts += 1;
+        if (o.failedAttempts >= 5) o.locked = true;
+        this.audit.push({
+          transactionId: t.id,
+          actorId: input.actorId,
+          visibility: 'PARTIES',
+          action: o.locked ? 'OTP_LOCKED' : 'OTP_ATTEMPT_FAILED',
+          fromStatus: t.status,
+          toStatus: t.status,
+          actorPartyRole: who,
+          createdAt: this.now(),
+        });
+        return {
+          outcome: o.locked ? 'LOCKED' : 'INCORRECT',
+          attemptsRemaining: Math.max(5 - o.failedAttempts, 0),
+        } as const;
+      }
+      o.consumed = true;
+      for (const l of this.links) if (l.transactionId === t.id && !l.revoked) l.used = true;
+      t.status = 'DELIVERED';
+      t.deliveredAt = t.updatedAt = this.now();
+      this.audit.push({
+        transactionId: t.id,
+        actorId: input.actorId,
+        visibility: 'PARTIES',
+        action: 'DELIVERY_VERIFIED',
+        fromStatus: 'DISPATCHED',
+        toStatus: 'DELIVERED',
+        actorPartyRole: who,
+        createdAt: t.deliveredAt,
+      });
+      return { outcome: 'OK', attemptsRemaining: 5 } as const;
+    });
+  }
+
+  reissueOtp(txnId: string, actorId: string, otpCiphertext: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DISPATCHED') throw workflowError('INVALID_TRANSITION');
+      const o = this.otps.get(t.id);
+      if (!o || o.consumed) throw workflowError('INVALID_TRANSITION');
+      o.ciphertext = otpCiphertext;
+      o.issuedAt = this.now();
+      o.expiresAtMs = Date.now() + WEEK_MS;
+      o.failedAttempts = 0;
+      o.locked = false;
+      t.updatedAt = this.now();
+      this.log(t, actorId, 'BUYER', 'OTP_REISSUED', t.status, t.status);
+      return this.view(t, actorId);
+    });
+  }
+
+  issueCourierLink(txnId: string, actorId: string, tokenHash: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.sellerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'DISPATCHED') throw workflowError('INVALID_TRANSITION');
+      for (const l of this.links) if (l.transactionId === t.id && !l.used) l.revoked = true;
+      this.links.push({
+        transactionId: t.id,
+        tokenHash,
+        expiresAtMs: Date.now() + WEEK_MS,
+        revoked: false,
+        used: false,
+      });
+      this.log(t, actorId, 'SELLER', 'COURIER_LINK_ISSUED', t.status, t.status);
+      return this.view(t, actorId);
+    });
+  }
+
+  revokeCourierLink(txnId: string, actorId: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.sellerId !== actorId) throw workflowError('FORBIDDEN');
+      const open = this.links.filter((l) => l.transactionId === t.id && !l.revoked && !l.used);
+      if (open.length === 0) throw workflowError('INVALID_TRANSITION');
+      for (const l of open) l.revoked = true;
+      this.log(t, actorId, 'SELLER', 'COURIER_LINK_REVOKED', t.status, t.status);
       return this.view(t, actorId);
     });
   }

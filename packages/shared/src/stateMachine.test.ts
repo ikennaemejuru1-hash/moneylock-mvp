@@ -39,6 +39,10 @@ function expected(status: TxnStatus, action: TxnAction, a: Actor): TxnStatus | n
   if (status === 'PAYMENT_SECURED' && action === 'DISPATCH' && a.role === 'SELLER') {
     return 'DISPATCHED';
   }
+  if (status === 'DISPATCHED') {
+    if (action === 'VERIFY_OTP' && a.role === 'SELLER') return 'DELIVERED';
+    if (action === 'REISSUE_OTP' && a.role === 'BUYER') return 'DISPATCHED';
+  }
   return null;
 }
 
@@ -69,6 +73,15 @@ describe('transition (exhaustive)', () => {
     }
   });
 
+  it('OTP verification only ever reaches DELIVERED, never COMPLETED', () => {
+    for (const status of TXN_STATUSES) {
+      for (const actor of ACTORS) {
+        const r = transition(status, 'VERIFY_OTP', actor);
+        if (r.ok) expect(r.next).toBe('DELIVERED');
+      }
+    }
+  });
+
   it('a failed payment never leaves ACCEPTED', () => {
     expect(transition('ACCEPTED', 'PAY_FAILURE', { role: 'BUYER', isCreator: false }).next).toBe(
       'ACCEPTED',
@@ -77,7 +90,7 @@ describe('transition (exhaustive)', () => {
 });
 
 describe('nextActionFor', () => {
-  it('highlights payment for the buyer and dispatch for the seller only', () => {
+  it('highlights payment, dispatch and the delivery code step only', () => {
     const roles: PartyRole[] = ['BUYER', 'SELLER'];
     for (const status of TXN_STATUSES) {
       for (const role of roles) {
@@ -85,6 +98,10 @@ describe('nextActionFor', () => {
         if (status === 'ACCEPTED' && role === 'BUYER') expect(action?.label).toBe('Pay now');
         else if (status === 'PAYMENT_SECURED' && role === 'SELLER') {
           expect(action?.label).toBe('Mark dispatched');
+        } else if (status === 'DISPATCHED' && role === 'SELLER') {
+          expect(action?.label).toBe('Enter delivery code');
+        } else if (status === 'DISPATCHED' && role === 'BUYER') {
+          expect(action?.label).toBe('Share your delivery code');
         } else expect(action).toBeNull();
       }
     }

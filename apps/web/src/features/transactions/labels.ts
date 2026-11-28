@@ -7,6 +7,12 @@ const TIMELINE_LABELS: Record<string, string> = {
   PAYMENT_ATTEMPT_FAILED: 'Simulated payment attempt failed',
   PAYMENT_SECURED: 'Simulated payment secured',
   DISPATCHED: 'Marked as dispatched',
+  OTP_ATTEMPT_FAILED: 'Incorrect delivery code entered',
+  OTP_LOCKED: 'Delivery code locked after too many attempts',
+  OTP_REISSUED: 'New delivery code issued',
+  COURIER_LINK_ISSUED: 'Courier link created',
+  COURIER_LINK_REVOKED: 'Courier link revoked',
+  DELIVERY_VERIFIED: 'Delivery confirmed with the handover code',
 };
 
 export function timelineLabel(action: string): string {

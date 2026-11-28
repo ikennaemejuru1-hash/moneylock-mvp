@@ -1,5 +1,9 @@
 import {
+  courierLinkIssuedSchema,
+  courierVerifyResponseSchema,
+  courierViewSchema,
   declineResponseSchema,
+  deliveryOtpResponseSchema,
   sharePreviewSchema,
   transactionDetailSchema,
   transactionListSchema,
@@ -65,6 +69,43 @@ export const transactionsApi = {
       accessToken,
     }),
 
+  getOtp: (accessToken: string, id: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/delivery/otp`, {
+      schema: deliveryOtpResponseSchema,
+      accessToken,
+    }),
+
+  reissueOtp: (accessToken: string, id: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/delivery/otp/reissue`, {
+      method: 'POST',
+      body: {},
+      schema: transactionDetailSchema,
+      accessToken,
+    }),
+
+  verifyOtp: (accessToken: string, id: string, otp: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/delivery/verify`, {
+      method: 'POST',
+      body: { otp },
+      schema: transactionDetailSchema,
+      accessToken,
+    }),
+
+  issueCourierLink: (accessToken: string, id: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/courier-link`, {
+      method: 'POST',
+      body: {},
+      schema: courierLinkIssuedSchema,
+      accessToken,
+    }),
+
+  revokeCourierLink: (accessToken: string, id: string) =>
+    apiRequest(`/transactions/${encodeURIComponent(id)}/courier-link`, {
+      method: 'DELETE',
+      schema: transactionDetailSchema,
+      accessToken,
+    }),
+
   sharePreview: (token: string) =>
     apiRequest(`/share/${encodeURIComponent(token)}`, { schema: sharePreviewSchema }),
 
@@ -82,5 +123,18 @@ export const transactionsApi = {
       body: {},
       schema: declineResponseSchema,
       accessToken,
+    }),
+};
+
+/** Courier endpoints need no account: the link token is the credential. */
+export const courierApi = {
+  view: (token: string) =>
+    apiRequest(`/courier/${encodeURIComponent(token)}`, { schema: courierViewSchema }),
+
+  verify: (token: string, otp: string) =>
+    apiRequest(`/courier/${encodeURIComponent(token)}/verify`, {
+      method: 'POST',
+      body: { otp },
+      schema: courierVerifyResponseSchema,
     }),
 };
