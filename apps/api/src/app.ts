@@ -23,11 +23,13 @@ export interface AppOptions {
   env: Env;
   logger?: Logger;
   rateLimit?: RateLimitConfig;
+  /** Overrides the /share/* limiter (60 per minute by default). Tests lower it. */
+  shareRateLimit?: RateLimitConfig;
   /** Defaults to the Supabase-backed implementation. Tests inject an in-memory fake. */
   data?: DataLayer;
 }
 
-export function createApp({ env, logger, rateLimit, data }: AppOptions): Express {
+export function createApp({ env, logger, rateLimit, shareRateLimit, data }: AppOptions): Express {
   const log = logger ?? createLogger(env);
   const app = express();
 
@@ -60,7 +62,11 @@ export function createApp({ env, logger, rateLimit, data }: AppOptions): Express
 
   app.use(
     API_BASE_PATH,
-    apiRouter({ env, data: data ?? createSupabaseDataLayer(createSupabaseAdminClient(env)) }),
+    apiRouter({
+      env,
+      data: data ?? createSupabaseDataLayer(createSupabaseAdminClient(env)),
+      shareRateLimit,
+    }),
   );
 
   app.use(notFoundHandler);

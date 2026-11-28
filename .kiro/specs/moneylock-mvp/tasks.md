@@ -28,18 +28,18 @@ Requirement numbers refer to `requirements.md`.
 - [x] 1.8 CI: Supabase integration job (`supabase start`, apply migrations)
 - [x] 1.9 Tests: 401/403 paths, RLS cross-user isolation, clients cannot write, role column immutable, audit log append-only
 
-## Phase 2: Create, share, accept (Req 2–5)
-- [ ] 2.1 Shared: transaction state machine, Zod schemas, kobo parsing/formatting (+ exhaustive unit tests)
-- [ ] 2.2 Idempotency middleware and table cleanup
-- [ ] 2.3 SQL: `fn_create_transaction` (creator role), `fn_accept_transaction`, `fn_decline_transaction`, `fn_cancel_transaction`
-- [ ] 2.4 API: create, list (as buyer/seller, filters, cursor), detail with party timeline, public share view, accept, decline, cancel; share rate limit
-- [ ] 2.5 Web: both dashboards, create form with role choice, transaction page (stepper, next-action card, timeline), copy link, share page with sign-in redirect
-- [ ] 2.6 Tests: validation 422, creator cannot accept, concurrent accept → one 409, non-party → 404, idempotent create, terms immutable after accept
+## Phase 2: Create, share, accept (Req 2–5) ✅ (awaiting review)
+- [x] 2.1 Shared: transaction state machine, Zod schemas, kobo parsing/formatting (+ exhaustive unit tests)
+- [x] 2.2 Idempotency middleware and table cleanup
+- [x] 2.3 SQL: `fn_create_transaction` (creator role), `fn_accept_transaction`, `fn_decline_transaction`, `fn_cancel_transaction`
+- [x] 2.4 API: create, list (as buyer/seller, filters, cursor), detail with party timeline, public share view, accept, decline, cancel; share rate limit
+- [x] 2.5 Web: both dashboards, create form with role choice, transaction page (stepper, next-action card, timeline), copy link, share page with sign-in redirect
+- [x] 2.6 Tests: validation 422, creator cannot accept, concurrent accept → one 409, non-party → 404, idempotent create, terms immutable after accept
 
-## Phase 3: Simulated payment and dispatch (Req 6–7)
-- [ ] 3.1 SQL: `fn_simulate_payment`, `fn_mark_dispatched`
-- [ ] 3.2 API + Web: payment step with simulation copy and success/failure toggle; dispatch form
-- [ ] 3.3 Tests: only buyer pays, concurrent/duplicate payment → one success, failure keeps `ACCEPTED`, only seller dispatches, no dispatch before payment
+## Phase 3: Simulated payment and dispatch (Req 6–7) ✅ (awaiting review)
+- [x] 3.1 SQL: `fn_simulate_payment`, `fn_mark_dispatched`
+- [x] 3.2 API + Web: payment step with simulation copy and success/failure toggle; dispatch form
+- [x] 3.3 Tests: only buyer pays, concurrent/duplicate payment → one success, failure keeps `ACCEPTED`, only seller dispatches, no dispatch before payment
 
 ## Phase 4: Delivery OTP and courier link (Req 8–9)
 - [ ] 4.1 OTP generation, AES-256-GCM encryption, expiry, attempt lock, reissue; add `OTP_ENCRYPTION_KEY` to env validation
@@ -72,6 +72,6 @@ Requirement numbers refer to `requirements.md`.
 - [ ] 8.1 Landing page, empty states, skeletons, toasts, motion pass
 - [ ] 8.2 Accessibility and responsive QA (360 / 768 / 1280 px)
 - [ ] 8.3 Security review: headers, CORS, rate limits, log redaction, dependency audit, Redis rate-limit store decision
-- [ ] 8.4 Pre-pilot checklist: email confirmation on, SMTP, `REQUIRE_EMAIL_VERIFIED=true`, evidence cleanup job, EXIF/malware decision
+- [ ] 8.4 Pre-pilot checklist: email confirmation on, SMTP, `REQUIRE_EMAIL_VERIFIED=true`, evidence cleanup job, schedule `fn_purge_idempotency_keys()` daily, EXIF/malware decision
 - [ ] 8.5 Playwright smoke test of the full flow
 - [ ] 8.6 Vercel deployment and Supabase migration push; README deployment guide

@@ -1,4 +1,19 @@
-import type { AuthUser, DataLayer, Profile } from '../src/data/dataLayer.js';
+import { randomUUID } from 'node:crypto';
+import type { SharePreview, TxnStatus, PartyRole } from '@moneylock/shared';
+import type {
+  AuthUser,
+  DataLayer,
+  IdempotencyClaim,
+  ListTransactionsInput,
+  ListTransactionsResult,
+  NewTransactionInput,
+  PaymentRecord,
+  Profile,
+  TimelineRecord,
+  TransactionRecord,
+  TransactionSummaryRecord,
+} from '../src/data/dataLayer.js';
+import { workflowError } from '../src/data/workflowErrors.js';
 
 export interface FakeUser {
   token: string;
@@ -6,9 +21,414 @@ export interface FakeUser {
   profile: Profile;
 }
 
-/** In-memory DataLayer for tests: no database or Supabase credentials needed. */
+interface StoredTxn {
+  id: string;
+  reference: string;
+  shareToken: string;
+  creatorId: string;
+  creatorRole: PartyRole;
+  sellerId: string | null;
+  buyerId: string | null;
+  title: string;
+  description: string;
+  amountKobo: number;
+  deliveryMethod: NewTransactionInput['deliveryMethod'];
+  deliveryNotes: string | null;
+  estDeliveryDays: number;
+  status: TxnStatus;
+  carrier: string | null;
+  trackingRef: string | null;
+  acceptedAt: string | null;
+  paidAt: string | null;
+  dispatchedAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface StoredAudit extends TimelineRecord {
+  transactionId: string;
+  actorId: string | null;
+  visibility: 'PARTIES' | 'ADMIN';
+}
+
+interface StoredIdempotency {
+  endpoint: string;
+  requestHash: string;
+  status: number | null;
+  body: unknown;
+  createdAt: number;
+}
+
+/**
+ * In-memory DataLayer for tests: no database or Supabase credentials needed.
+ * The workflow methods mirror the SQL functions in supabase/migrations one for one; the
+ * contract tests (workflow.contract.test.ts) run the same suite against this fake and
+ * against the real SQL in pglite to keep them in agreement.
+ */
 export class FakeDataLayer implements DataLayer {
   private readonly users = new Map<string, FakeUser>();
+  private readonly txns = new Map<string, StoredTxn>();
+  private readonly payments = new Map<string, (PaymentRecord & { id: string })[]>();
+  private readonly audit: StoredAudit[] = [];
+  private readonly idempotency = new Map<string, StoredIdempotency>();
+  private clock = Date.parse('2026-01-01T00:00:00.000Z');
+
+  /** Test hook: makes every stored idempotency key appear `hours` older. */
+  ageIdempotencyKeys(hours: number): Promise<void> {
+    for (const row of this.idempotency.values()) row.createdAt -= hours * 3_600_000;
+    return Promise.resolve();
+  }
+
+  private now(): string {
+    this.clock += 1;
+    return new Date(this.clock).toISOString();
+  }
+
+  private nameOf(userId: string | null): string | null {
+    if (!userId) return null;
+    for (const u of this.users.values()) if (u.user.id === userId) return u.profile.fullName;
+    return null;
+  }
+
+  private lock(txnId: string, actorId: string): StoredTxn {
+    const t = this.txns.get(txnId);
+    if (!t || (t.buyerId !== actorId && t.sellerId !== actorId)) throw workflowError('NOT_FOUND');
+    return t;
+  }
+
+  private lockByToken(token: string): StoredTxn {
+    for (const t of this.txns.values()) if (t.shareToken === token) return t;
+    throw workflowError('NOT_FOUND');
+  }
+
+  private log(
+    t: StoredTxn,
+    actorId: string,
+    party: PartyRole | null,
+    action: string,
+    from: TxnStatus | null,
+    to: TxnStatus | null,
+  ) {
+    this.audit.push({
+      transactionId: t.id,
+      actorId,
+      visibility: 'PARTIES',
+      action,
+      fromStatus: from,
+      toStatus: to,
+      actorPartyRole: party,
+      createdAt: this.now(),
+    });
+  }
+
+  private partyOf(t: StoredTxn, actorId: string): PartyRole | null {
+    return t.buyerId === actorId ? 'BUYER' : t.sellerId === actorId ? 'SELLER' : null;
+  }
+
+  private summary(t: StoredTxn): TransactionSummaryRecord {
+    return {
+      id: t.id,
+      reference: t.reference,
+      title: t.title,
+      amountKobo: t.amountKobo,
+      currency: 'NGN',
+      status: t.status,
+      creatorId: t.creatorId,
+      creatorRole: t.creatorRole,
+      sellerId: t.sellerId,
+      buyerId: t.buyerId,
+      sellerName: this.nameOf(t.sellerId),
+      buyerName: this.nameOf(t.buyerId),
+      createdAt: t.createdAt,
+      updatedAt: t.updatedAt,
+    };
+  }
+
+  private view(t: StoredTxn, actorId: string): TransactionRecord {
+    const list = this.payments.get(t.id) ?? [];
+    const best = [...list].sort(
+      (a, b) =>
+        Number(b.status !== 'FAILED') - Number(a.status !== 'FAILED') ||
+        b.createdAt.localeCompare(a.createdAt),
+    )[0];
+    return {
+      ...this.summary(t),
+      description: t.description,
+      deliveryMethod: t.deliveryMethod,
+      deliveryNotes: t.deliveryNotes,
+      estDeliveryDays: t.estDeliveryDays,
+      shareToken: t.creatorId === actorId ? t.shareToken : null,
+      carrier: t.carrier,
+      trackingRef: t.trackingRef,
+      acceptedAt: t.acceptedAt,
+      paidAt: t.paidAt,
+      dispatchedAt: t.dispatchedAt,
+      cancelledAt: t.cancelledAt,
+      payment: best
+        ? {
+            reference: best.reference,
+            status: best.status,
+            amountKobo: best.amountKobo,
+            createdAt: best.createdAt,
+          }
+        : null,
+      failedPaymentAttempts: list.filter((p) => p.status === 'FAILED').length,
+      timeline: this.audit
+        .filter((a) => a.transactionId === t.id && a.visibility === 'PARTIES')
+        .map(({ action, fromStatus, toStatus, actorPartyRole, createdAt }) => ({
+          action,
+          fromStatus,
+          toStatus,
+          actorPartyRole,
+          createdAt,
+        })),
+    };
+  }
+
+  createTransaction(
+    actorId: string,
+    input: NewTransactionInput,
+    ids: { reference: string; shareToken: string },
+  ): Promise<TransactionRecord> {
+    const at = this.now();
+    const t: StoredTxn = {
+      id: randomUUID(),
+      reference: ids.reference,
+      shareToken: ids.shareToken,
+      creatorId: actorId,
+      creatorRole: input.creatorRole,
+      sellerId: input.creatorRole === 'SELLER' ? actorId : null,
+      buyerId: input.creatorRole === 'BUYER' ? actorId : null,
+      title: input.title,
+      description: input.description,
+      amountKobo: input.amountKobo,
+      deliveryMethod: input.deliveryMethod,
+      deliveryNotes: input.deliveryNotes ? input.deliveryNotes : null,
+      estDeliveryDays: input.estDeliveryDays,
+      status: 'PENDING_ACCEPTANCE',
+      carrier: null,
+      trackingRef: null,
+      acceptedAt: null,
+      paidAt: null,
+      dispatchedAt: null,
+      cancelledAt: null,
+      createdAt: at,
+      updatedAt: at,
+    };
+    this.txns.set(t.id, t);
+    this.log(t, actorId, input.creatorRole, 'TRANSACTION_CREATED', null, t.status);
+    return Promise.resolve(this.view(t, actorId));
+  }
+
+  getTransaction(txnId: string, actorId: string): Promise<TransactionRecord | null> {
+    const t = this.txns.get(txnId);
+    if (!t || (t.buyerId !== actorId && t.sellerId !== actorId)) return Promise.resolve(null);
+    return Promise.resolve(this.view(t, actorId));
+  }
+
+  listTransactions(actorId: string, input: ListTransactionsInput): Promise<ListTransactionsResult> {
+    const limit = Math.min(Math.max(input.limit, 1), 50);
+    const rows = [...this.txns.values()]
+      .filter((t) => (input.as === 'BUYER' ? t.buyerId === actorId : t.sellerId === actorId))
+      .filter((t) => !input.status || t.status === input.status)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))
+      .filter((t) => {
+        const c = input.cursor;
+        if (!c) return true;
+        return t.updatedAt < c.updatedAt || (t.updatedAt === c.updatedAt && t.id < c.id);
+      });
+    return Promise.resolve({
+      items: rows.slice(0, limit).map((t) => this.summary(t)),
+      hasMore: rows.length > limit,
+    });
+  }
+
+  getSharePreview(shareToken: string): Promise<SharePreview | null> {
+    for (const t of this.txns.values()) {
+      if (t.shareToken !== shareToken) continue;
+      return Promise.resolve({
+        title: t.title,
+        description: t.description,
+        amountKobo: t.amountKobo,
+        currency: 'NGN',
+        deliveryMethod: t.deliveryMethod,
+        deliveryNotes: t.deliveryNotes,
+        estDeliveryDays: t.estDeliveryDays,
+        status: t.status,
+        creatorName: this.nameOf(t.creatorId) ?? '',
+        creatorRole: t.creatorRole,
+      });
+    }
+    return Promise.resolve(null);
+  }
+
+  private checkCounterparty(t: StoredTxn, actorId: string): void {
+    if (t.creatorId === actorId) throw workflowError('FORBIDDEN');
+    if (t.buyerId && t.sellerId) throw workflowError('ALREADY_ACCEPTED');
+    if (t.status !== 'PENDING_ACCEPTANCE') throw workflowError('INVALID_TRANSITION');
+  }
+
+  acceptTransaction(shareToken: string, actorId: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lockByToken(shareToken);
+      this.checkCounterparty(t, actorId);
+      const role: PartyRole = t.creatorRole === 'SELLER' ? 'BUYER' : 'SELLER';
+      if (role === 'BUYER') t.buyerId = actorId;
+      else t.sellerId = actorId;
+      t.status = 'ACCEPTED';
+      t.acceptedAt = t.updatedAt = this.now();
+      this.log(t, actorId, role, 'TRANSACTION_ACCEPTED', 'PENDING_ACCEPTANCE', 'ACCEPTED');
+      return this.view(t, actorId);
+    });
+  }
+
+  declineTransaction(shareToken: string, actorId: string): Promise<{ status: TxnStatus }> {
+    return this.run(() => {
+      const t = this.lockByToken(shareToken);
+      this.checkCounterparty(t, actorId);
+      this.log(t, actorId, null, 'TRANSACTION_DECLINED', t.status, t.status);
+      return { status: t.status };
+    });
+  }
+
+  cancelTransaction(txnId: string, actorId: string): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.status === 'PENDING_ACCEPTANCE') {
+        if (t.creatorId !== actorId) throw workflowError('FORBIDDEN');
+      } else if (t.status !== 'ACCEPTED') {
+        throw workflowError('INVALID_TRANSITION');
+      }
+      const from = t.status;
+      t.status = 'CANCELLED';
+      t.cancelledAt = t.updatedAt = this.now();
+      this.log(t, actorId, this.partyOf(t, actorId), 'TRANSACTION_CANCELLED', from, 'CANCELLED');
+      return this.view(t, actorId);
+    });
+  }
+
+  simulatePayment(
+    txnId: string,
+    actorId: string,
+    outcome: 'SUCCESS' | 'FAILURE',
+    paymentReference: string,
+  ): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.buyerId !== actorId) throw workflowError('FORBIDDEN');
+      const list = this.payments.get(t.id) ?? [];
+      if (list.some((p) => p.status !== 'FAILED')) throw workflowError('PAYMENT_ALREADY_SECURED');
+      if (t.status !== 'ACCEPTED') throw workflowError('INVALID_TRANSITION');
+      const at = this.now();
+      list.push({
+        id: randomUUID(),
+        reference: paymentReference,
+        status: outcome === 'SUCCESS' ? 'SECURED' : 'FAILED',
+        amountKobo: t.amountKobo,
+        createdAt: at,
+      });
+      this.payments.set(t.id, list);
+      t.updatedAt = at;
+      if (outcome === 'SUCCESS') {
+        t.status = 'PAYMENT_SECURED';
+        t.paidAt = at;
+        this.log(t, actorId, 'BUYER', 'PAYMENT_SECURED', 'ACCEPTED', 'PAYMENT_SECURED');
+      } else {
+        this.log(t, actorId, 'BUYER', 'PAYMENT_ATTEMPT_FAILED', 'ACCEPTED', 'ACCEPTED');
+      }
+      return this.view(t, actorId);
+    });
+  }
+
+  markDispatched(
+    txnId: string,
+    actorId: string,
+    input: { carrier: string | undefined; trackingRef: string | undefined },
+  ): Promise<TransactionRecord> {
+    return this.run(() => {
+      const t = this.lock(txnId, actorId);
+      if (t.sellerId !== actorId) throw workflowError('FORBIDDEN');
+      if (t.status !== 'PAYMENT_SECURED') throw workflowError('INVALID_TRANSITION');
+      t.status = 'DISPATCHED';
+      t.carrier = input.carrier ? input.carrier : null;
+      t.trackingRef = input.trackingRef ? input.trackingRef : null;
+      t.dispatchedAt = t.updatedAt = this.now();
+      this.log(t, actorId, 'SELLER', 'DISPATCHED', 'PAYMENT_SECURED', 'DISPATCHED');
+      return this.view(t, actorId);
+    });
+  }
+
+  /** Runs a synchronous body and returns a promise, so a thrown AppError becomes a rejection. */
+  private run<T>(body: () => T): Promise<T> {
+    try {
+      return Promise.resolve(body());
+    } catch (error) {
+      return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  claimIdempotencyKey(
+    userId: string,
+    key: string,
+    endpoint: string,
+    requestHash: string,
+  ): Promise<IdempotencyClaim> {
+    const id = `${userId}:${key}`;
+    const nowMs = Date.now();
+    let row = this.idempotency.get(id);
+    if (row && nowMs - row.createdAt > 24 * 3_600_000) {
+      this.idempotency.delete(id);
+      row = undefined;
+    }
+    if (!row) {
+      this.idempotency.set(id, {
+        endpoint,
+        requestHash,
+        status: null,
+        body: null,
+        createdAt: nowMs,
+      });
+      return Promise.resolve({ state: 'new' });
+    }
+    if (row.endpoint !== endpoint || row.requestHash !== requestHash) {
+      return Promise.resolve({ state: 'mismatch' });
+    }
+    if (row.status === null) return Promise.resolve({ state: 'in_progress' });
+    return Promise.resolve({ state: 'replay', status: row.status, body: row.body });
+  }
+
+  completeIdempotencyKey(
+    userId: string,
+    key: string,
+    status: number,
+    body: unknown,
+  ): Promise<void> {
+    const row = this.idempotency.get(`${userId}:${key}`);
+    if (row && row.status === null) {
+      row.status = status;
+      row.body = body;
+    }
+    return Promise.resolve();
+  }
+
+  releaseIdempotencyKey(userId: string, key: string): Promise<void> {
+    const id = `${userId}:${key}`;
+    if (this.idempotency.get(id)?.status === null) this.idempotency.delete(id);
+    return Promise.resolve();
+  }
+
+  purgeIdempotencyKeys(hours: number): Promise<number> {
+    const nowMs = Date.now();
+    let n = 0;
+    for (const [id, row] of this.idempotency) {
+      if (nowMs - row.createdAt > hours * 3_600_000) {
+        this.idempotency.delete(id);
+        n += 1;
+      }
+    }
+    return Promise.resolve(n);
+  }
 
   addUser(
     id: string,

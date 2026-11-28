@@ -1,19 +1,21 @@
 import { signUpSchema } from '@moneylock/shared';
 import { useState, type FormEvent } from 'react';
-import { Link, Navigate } from 'react-router';
+import { Link, Navigate, useLocation } from 'react-router';
 import { useAuth } from '../auth/authContext';
 import { AuthFailure } from '../auth/authService';
+import { returnPath } from '../auth/returnPath';
 import { Button } from '../components/ui/Button';
 import { TextField } from '../components/ui/TextField';
 
 export function SignUpPage() {
   const { service, session } = useAuth();
+  const location = useLocation();
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [confirmEmail, setConfirmEmail] = useState(false);
 
-  if (session) return <Navigate to="/dashboard" replace />;
+  if (session) return <Navigate to={returnPath(location.state)} replace />;
 
   if (confirmEmail) {
     return (
@@ -22,7 +24,11 @@ export function SignUpPage() {
         <p role="status" className="mt-3 text-ink-500">
           We sent you a confirmation link. Open it, then sign in to continue.
         </p>
-        <Link to="/sign-in" className="mt-6 inline-block font-semibold text-brand-700">
+        <Link
+          to="/sign-in"
+          state={location.state}
+          className="mt-6 inline-block font-semibold text-brand-700"
+        >
           Go to sign in
         </Link>
       </section>
@@ -96,7 +102,7 @@ export function SignUpPage() {
       </form>
       <p className="mt-6 text-sm text-ink-500">
         Already have an account?{' '}
-        <Link to="/sign-in" className="font-semibold text-brand-700">
+        <Link to="/sign-in" state={location.state} className="font-semibold text-brand-700">
           Sign in
         </Link>
       </p>

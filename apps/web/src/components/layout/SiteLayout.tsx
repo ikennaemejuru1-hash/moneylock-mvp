@@ -27,6 +27,12 @@ export function SiteLayout() {
                 <Link to="/dashboard" className="ml-2 rounded-md px-2 py-1 hover:text-ink-900">
                   Dashboard
                 </Link>
+                <Link
+                  to="/app/transactions/new"
+                  className="ml-2 rounded-md px-2 py-1 hover:text-ink-900"
+                >
+                  New transaction
+                </Link>
                 <button
                   type="button"
                   onClick={() => void service?.signOut()}

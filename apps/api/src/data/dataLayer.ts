@@ -1,4 +1,13 @@
+import type {
+  DeliveryMethod,
+  PartyRole,
+  PaymentOutcome,
+  SharePreview,
+  TxnStatus,
+} from '@moneylock/shared';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import type { AppError } from '../lib/errors.js';
+import { parseWorkflowError } from './workflowErrors.js';
 
 export type UserRole = 'user' | 'admin';
 
@@ -16,15 +25,132 @@ export interface AuthUser {
   emailVerified: boolean;
 }
 
+export interface TransactionSummaryRecord {
+  id: string;
+  reference: string;
+  title: string;
+  amountKobo: number;
+  currency: 'NGN';
+  status: TxnStatus;
+  creatorId: string;
+  creatorRole: PartyRole;
+  sellerId: string | null;
+  buyerId: string | null;
+  sellerName: string | null;
+  buyerName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PaymentRecord {
+  reference: string;
+  status: 'FAILED' | 'SECURED' | 'RELEASED' | 'REFUNDED';
+  amountKobo: number;
+  createdAt: string;
+}
+
+export interface TimelineRecord {
+  action: string;
+  fromStatus: TxnStatus | null;
+  toStatus: TxnStatus | null;
+  actorPartyRole: PartyRole | null;
+  createdAt: string;
+}
+
+export interface TransactionRecord extends TransactionSummaryRecord {
+  description: string;
+  deliveryMethod: DeliveryMethod;
+  deliveryNotes: string | null;
+  estDeliveryDays: number;
+  /** Set only when the requesting user is the creator. */
+  shareToken: string | null;
+  carrier: string | null;
+  trackingRef: string | null;
+  acceptedAt: string | null;
+  paidAt: string | null;
+  dispatchedAt: string | null;
+  cancelledAt: string | null;
+  payment: PaymentRecord | null;
+  failedPaymentAttempts: number;
+  timeline: TimelineRecord[];
+}
+
+export interface NewTransactionInput {
+  creatorRole: PartyRole;
+  title: string;
+  description: string;
+  amountKobo: number;
+  deliveryMethod: DeliveryMethod;
+  deliveryNotes: string | undefined;
+  estDeliveryDays: number;
+}
+
+export interface ListTransactionsInput {
+  as: PartyRole;
+  status: TxnStatus | undefined;
+  cursor: { updatedAt: string; id: string } | undefined;
+  limit: number;
+}
+
+export interface ListTransactionsResult {
+  items: TransactionSummaryRecord[];
+  hasMore: boolean;
+}
+
+export type IdempotencyClaim =
+  | { state: 'new' }
+  | { state: 'replay'; status: number; body: unknown }
+  | { state: 'mismatch' }
+  | { state: 'in_progress' };
+
 /**
  * Everything the API needs from the database and auth provider. Routes depend on this
- * interface only, so tests run against an in-memory fake with no credentials. Later phases
- * add the transaction workflow methods here.
+ * interface only, so tests run against an in-memory fake with no credentials.
+ *
+ * Workflow methods mirror the SQL functions of the same purpose (supabase/migrations). They
+ * throw AppError with the workflow codes (see workflowErrors.ts) and never return data for a
+ * user who is not a party, except through the share-token methods.
  */
 export interface DataLayer {
   /** Returns the user for a valid access token, or null if it is missing, expired or invalid. */
   verifyAccessToken(token: string): Promise<AuthUser | null>;
   getProfile(userId: string): Promise<Profile | null>;
+
+  createTransaction(
+    actorId: string,
+    input: NewTransactionInput,
+    ids: { reference: string; shareToken: string },
+  ): Promise<TransactionRecord>;
+  /** Null when the transaction does not exist or the actor is not a party. */
+  getTransaction(txnId: string, actorId: string): Promise<TransactionRecord | null>;
+  listTransactions(actorId: string, input: ListTransactionsInput): Promise<ListTransactionsResult>;
+  /** Null when the token is unknown. */
+  getSharePreview(shareToken: string): Promise<SharePreview | null>;
+  acceptTransaction(shareToken: string, actorId: string): Promise<TransactionRecord>;
+  declineTransaction(shareToken: string, actorId: string): Promise<{ status: TxnStatus }>;
+  cancelTransaction(txnId: string, actorId: string): Promise<TransactionRecord>;
+  simulatePayment(
+    txnId: string,
+    actorId: string,
+    outcome: PaymentOutcome,
+    paymentReference: string,
+  ): Promise<TransactionRecord>;
+  markDispatched(
+    txnId: string,
+    actorId: string,
+    input: { carrier: string | undefined; trackingRef: string | undefined },
+  ): Promise<TransactionRecord>;
+
+  claimIdempotencyKey(
+    userId: string,
+    key: string,
+    endpoint: string,
+    requestHash: string,
+  ): Promise<IdempotencyClaim>;
+  completeIdempotencyKey(userId: string, key: string, status: number, body: unknown): Promise<void>;
+  releaseIdempotencyKey(userId: string, key: string): Promise<void>;
+  /** Deletes keys older than `hours`. Returns how many were removed. */
+  purgeIdempotencyKeys(hours: number): Promise<number>;
 }
 
 interface ProfileRow {
@@ -35,7 +161,75 @@ interface ProfileRow {
   created_at: string;
 }
 
+type Json = Record<string, unknown>;
+
+function mapSummary(r: Json): TransactionSummaryRecord {
+  return {
+    id: r.id as string,
+    reference: r.reference as string,
+    title: r.title as string,
+    amountKobo: Number(r.amount_kobo),
+    currency: 'NGN',
+    status: r.status as TxnStatus,
+    creatorId: r.creator_id as string,
+    creatorRole: r.creator_role as PartyRole,
+    sellerId: (r.seller_id as string | null) ?? null,
+    buyerId: (r.buyer_id as string | null) ?? null,
+    sellerName: (r.seller_name as string | null) ?? null,
+    buyerName: (r.buyer_name as string | null) ?? null,
+    createdAt: r.created_at as string,
+    updatedAt: r.updated_at as string,
+  };
+}
+
+function mapTransaction(r: Json): TransactionRecord {
+  const payment = r.payment as Json | null;
+  const timeline = (r.timeline as Json[] | null) ?? [];
+  const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
+  return {
+    ...mapSummary(r),
+    description: r.description as string,
+    deliveryMethod: r.delivery_method as DeliveryMethod,
+    deliveryNotes: str(r.delivery_notes),
+    estDeliveryDays: Number(r.est_delivery_days),
+    shareToken: str(r.share_token),
+    carrier: str(r.carrier),
+    trackingRef: str(r.tracking_ref),
+    acceptedAt: str(r.accepted_at),
+    paidAt: str(r.paid_at),
+    dispatchedAt: str(r.dispatched_at),
+    cancelledAt: str(r.cancelled_at),
+    payment: payment
+      ? {
+          reference: payment.reference as string,
+          status: payment.status as PaymentRecord['status'],
+          amountKobo: Number(payment.amount_kobo),
+          createdAt: payment.created_at as string,
+        }
+      : null,
+    failedPaymentAttempts: Number(r.failed_payment_attempts ?? 0),
+    timeline: timeline.map((e) => ({
+      action: e.action as string,
+      fromStatus: (e.from_status as TxnStatus | null) ?? null,
+      toStatus: (e.to_status as TxnStatus | null) ?? null,
+      actorPartyRole: (e.actor_party_role as PartyRole | null) ?? null,
+      createdAt: e.created_at as string,
+    })),
+  };
+}
+
 export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
+  /** Calls a workflow SQL function. Known 'ML:<CODE>' failures become AppErrors. */
+  async function rpc<T>(fn: string, args: Record<string, unknown>): Promise<T> {
+    const { data, error } = await client.rpc(fn, args);
+    if (error) {
+      const known: AppError | undefined = parseWorkflowError(error.message);
+      if (known) throw known;
+      throw new Error(`${fn} failed: ${error.message}`);
+    }
+    return data as T;
+  }
+
   return {
     async verifyAccessToken(token) {
       const { data, error } = await client.auth.getUser(token);
@@ -62,6 +256,126 @@ export function createSupabaseDataLayer(client: SupabaseClient): DataLayer {
         role: data.role,
         createdAt: data.created_at,
       };
+    },
+
+    async createTransaction(actorId, input, ids) {
+      const row = await rpc<Json>('fn_create_transaction', {
+        p_actor: actorId,
+        p_creator_role: input.creatorRole,
+        p_title: input.title,
+        p_description: input.description,
+        p_amount_kobo: input.amountKobo,
+        p_delivery_method: input.deliveryMethod,
+        p_delivery_notes: input.deliveryNotes ?? null,
+        p_est_delivery_days: input.estDeliveryDays,
+        p_reference: ids.reference,
+        p_share_token: ids.shareToken,
+      });
+      return mapTransaction(row);
+    },
+
+    async getTransaction(txnId, actorId) {
+      const row = await rpc<Json | null>('fn_get_transaction', {
+        p_txn: txnId,
+        p_actor: actorId,
+      });
+      return row ? mapTransaction(row) : null;
+    },
+
+    async listTransactions(actorId, input) {
+      const result = await rpc<{ items: Json[]; has_more: boolean }>('fn_list_transactions', {
+        p_actor: actorId,
+        p_as: input.as,
+        p_status: input.status ?? null,
+        p_cursor_ts: input.cursor?.updatedAt ?? null,
+        p_cursor_id: input.cursor?.id ?? null,
+        p_limit: input.limit,
+      });
+      return { items: result.items.map(mapSummary), hasMore: result.has_more };
+    },
+
+    async getSharePreview(shareToken) {
+      const r = await rpc<Json | null>('fn_get_share', { p_share_token: shareToken });
+      if (!r) return null;
+      return {
+        title: r.title as string,
+        description: r.description as string,
+        amountKobo: Number(r.amount_kobo),
+        currency: 'NGN',
+        deliveryMethod: r.delivery_method as DeliveryMethod,
+        deliveryNotes: (r.delivery_notes as string | null) ?? null,
+        estDeliveryDays: Number(r.est_delivery_days),
+        status: r.status as TxnStatus,
+        creatorName: r.creator_name as string,
+        creatorRole: r.creator_role as PartyRole,
+      };
+    },
+
+    async acceptTransaction(shareToken, actorId) {
+      return mapTransaction(
+        await rpc<Json>('fn_accept_transaction', { p_share_token: shareToken, p_actor: actorId }),
+      );
+    },
+
+    async declineTransaction(shareToken, actorId) {
+      return rpc<{ status: TxnStatus }>('fn_decline_transaction', {
+        p_share_token: shareToken,
+        p_actor: actorId,
+      });
+    },
+
+    async cancelTransaction(txnId, actorId) {
+      return mapTransaction(
+        await rpc<Json>('fn_cancel_transaction', { p_txn: txnId, p_actor: actorId }),
+      );
+    },
+
+    async simulatePayment(txnId, actorId, outcome, paymentReference) {
+      return mapTransaction(
+        await rpc<Json>('fn_simulate_payment', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_outcome: outcome,
+          p_reference: paymentReference,
+        }),
+      );
+    },
+
+    async markDispatched(txnId, actorId, input) {
+      return mapTransaction(
+        await rpc<Json>('fn_mark_dispatched', {
+          p_txn: txnId,
+          p_actor: actorId,
+          p_carrier: input.carrier ?? null,
+          p_tracking_ref: input.trackingRef ?? null,
+        }),
+      );
+    },
+
+    async claimIdempotencyKey(userId, key, endpoint, requestHash) {
+      const r = await rpc<{ state: IdempotencyClaim['state']; status?: number; body?: unknown }>(
+        'fn_claim_idempotency_key',
+        { p_user: userId, p_key: key, p_endpoint: endpoint, p_request_hash: requestHash },
+      );
+      if (r.state === 'replay') return { state: 'replay', status: r.status ?? 200, body: r.body };
+      return { state: r.state } as IdempotencyClaim;
+    },
+
+    async completeIdempotencyKey(userId, key, status, body) {
+      await rpc('fn_complete_idempotency_key', {
+        p_user: userId,
+        p_key: key,
+        p_status: status,
+        p_body: body,
+      });
+    },
+
+    async releaseIdempotencyKey(userId, key) {
+      await rpc('fn_release_idempotency_key', { p_user: userId, p_key: key });
+    },
+
+    async purgeIdempotencyKeys(hours) {
+      return rpc<number>('fn_purge_idempotency_keys', { p_older_than: `${hours} hours` });
     },
   };
 }

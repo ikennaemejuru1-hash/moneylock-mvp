@@ -85,7 +85,7 @@ The web app refuses to initialise Supabase if given a secret/service-role key. I
 3. **Authentication → URL Configuration:** set Site URL to `http://localhost:5173` for development.
 4. Copy the project URL, publishable key and secret key into the env files above.
 
-`supabase/config.jsonc` mirrors these settings for local Supabase (`supabase start`). Migrations, RLS policies and the admin-grant procedure arrive in Phase 1.
+`supabase/config.jsonc` mirrors these settings for local Supabase (`supabase start`). Migrations are in `supabase/migrations` (schema and RLS, then the workflow functions for create/accept/cancel/payment/dispatch). The admin-grant procedure is in `supabase/admin-grant.sql`. API workflow tests run the SQL for real in an in-process Postgres (pglite), so no Docker or Supabase credentials are needed to run `npm test`.
 
 **Before a public pilot:** turn on Confirm email, configure custom SMTP, set `REQUIRE_EMAIL_VERIFIED=true`, and add the production URL to the redirect allowlist.
 

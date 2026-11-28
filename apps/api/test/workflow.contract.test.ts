@@ -1,0 +1,792 @@
+import { randomUUID } from 'node:crypto';
+import {
+  transactionDetailSchema,
+  transactionListSchema,
+  sharePreviewSchema,
+  apiErrorBodySchema,
+  transition,
+  type Actor,
+  type TxnAction,
+  type TxnStatus,
+} from '@moneylock/shared';
+import request from 'supertest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { HARNESS_FACTORIES, type Harness, type TestUser } from './harness.js';
+
+/**
+ * The same suite runs against the in-memory fake and against the real SQL functions in pglite,
+ * so the fake cannot drift from the database rules.
+ */
+describe.each(HARNESS_FACTORIES)('transaction workflow API (%s)', (_name, factory) => {
+  let h: Harness;
+  let seller: TestUser;
+  let buyer: TestUser;
+  let carol: TestUser;
+  let dave: TestUser;
+
+  beforeAll(async () => {
+    h = await factory();
+    seller = await h.addUser('Sam Seller');
+    buyer = await h.addUser('Bola Buyer');
+    carol = await h.addUser('Carol Other');
+    dave = await h.addUser('Dave Other');
+  });
+  afterAll(async () => {
+    await h.close();
+  });
+
+  const validBody = {
+    creatorRole: 'SELLER',
+    title: 'Used phone',
+    description: 'Good condition, 128GB',
+    amountKobo: 500_000,
+    deliveryMethod: 'COURIER',
+    deliveryNotes: 'Lagos only',
+    estDeliveryDays: 3,
+  };
+
+  const api = {
+    create: (u: TestUser, body: object = validBody, key: string = randomUUID()) =>
+      request(h.app)
+        .post('/api/v1/transactions')
+        .set('Authorization', `Bearer ${u.token}`)
+        .set('Idempotency-Key', key)
+        .send(body),
+    get: (u: TestUser, id: string) =>
+      request(h.app).get(`/api/v1/transactions/${id}`).set('Authorization', `Bearer ${u.token}`),
+    list: (u: TestUser, query: string) =>
+      request(h.app).get(`/api/v1/transactions?${query}`).set('Authorization', `Bearer ${u.token}`),
+    cancel: (u: TestUser, id: string) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/cancel`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({}),
+    share: (token: string) => request(h.app).get(`/api/v1/share/${token}`),
+    accept: (u: TestUser, token: string, body: object = { acceptTerms: true }) =>
+      request(h.app)
+        .post(`/api/v1/share/${token}/accept`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send(body),
+    decline: (u: TestUser, token: string) =>
+      request(h.app)
+        .post(`/api/v1/share/${token}/decline`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send({}),
+    pay: (u: TestUser, id: string, outcome: string, key: string = randomUUID()) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/payment`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .set('Idempotency-Key', key)
+        .send({ outcome }),
+    dispatch: (u: TestUser, id: string, body: object = {}) =>
+      request(h.app)
+        .post(`/api/v1/transactions/${id}/dispatch`)
+        .set('Authorization', `Bearer ${u.token}`)
+        .send(body),
+  };
+
+  /** Creates a seller-created transaction and returns its id and share token. */
+  async function created(creator: TestUser = seller, role: 'SELLER' | 'BUYER' = 'SELLER') {
+    const res = await api.create(creator, { ...validBody, creatorRole: role });
+    expect(res.status).toBe(201);
+    const t = transactionDetailSchema.parse(res.body);
+    return { id: t.id, token: t.shareToken ?? '' };
+  }
+
+  async function accepted() {
+    const t = await created();
+    expect((await api.accept(buyer, t.token)).status).toBe(200);
+    return t;
+  }
+
+  async function secured() {
+    const t = await accepted();
+    expect((await api.pay(buyer, t.id, 'SUCCESS')).status).toBe(200);
+    return t;
+  }
+
+  function errorCode(body: unknown): string {
+    return apiErrorBodySchema.parse(body).error.code;
+  }
+
+  describe('create (Req 3)', () => {
+    it('creates PENDING_ACCEPTANCE bound to the creator role and returns the share token', async () => {
+      const res = await api.create(seller);
+      expect(res.status).toBe(201);
+      const t = transactionDetailSchema.parse(res.body);
+      expect(t.status).toBe('PENDING_ACCEPTANCE');
+      expect(t.myRole).toBe('SELLER');
+      expect(t.isCreator).toBe(true);
+      expect(t.sellerName).toBe('Sam Seller');
+      expect(t.buyerName).toBeNull();
+      expect(t.reference).toMatch(/^ML-[A-Z0-9]{8}$/);
+      expect(t.shareToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(t.timeline.map((e) => e.action)).toEqual(['TRANSACTION_CREATED']);
+    });
+
+    it('lets a buyer create with the BUYER role', async () => {
+      const t = transactionDetailSchema.parse(
+        (await api.create(buyer, { ...validBody, creatorRole: 'BUYER' })).body,
+      );
+      expect(t.myRole).toBe('BUYER');
+      expect(t.buyerName).toBe('Bola Buyer');
+      expect(t.sellerName).toBeNull();
+    });
+
+    it('returns 401 without a token', async () => {
+      const res = await request(h.app)
+        .post('/api/v1/transactions')
+        .set('Idempotency-Key', randomUUID())
+        .send(validBody);
+      expect(res.status).toBe(401);
+    });
+
+    it.each([
+      ['short title', { title: 'ab' }, 'title'],
+      ['price too low', { amountKobo: 9_999 }, 'amountKobo'],
+      ['price too high', { amountKobo: 1_000_000_001 }, 'amountKobo'],
+      ['non-integer price', { amountKobo: 100.5 }, 'amountKobo'],
+      ['non-NGN currency', { currency: 'USD' }, 'currency'],
+      ['bad delivery method', { deliveryMethod: 'DRONE' }, 'deliveryMethod'],
+      ['too many days', { estDeliveryDays: 61 }, 'estDeliveryDays'],
+      ['long notes', { deliveryNotes: 'x'.repeat(501) }, 'deliveryNotes'],
+    ])('returns 422 with a field error for %s and creates nothing', async (_n, patch, field) => {
+      const before = await api.list(seller, 'as=SELLER&limit=50');
+      const res = await api.create(seller, { ...validBody, ...patch });
+      expect(res.status).toBe(422);
+      const err = apiErrorBodySchema.parse(res.body).error;
+      expect(err.code).toBe('VALIDATION_FAILED');
+      expect(err.fields?.[field]?.length).toBeGreaterThan(0);
+      const after = await api.list(seller, 'as=SELLER&limit=50');
+      expect(transactionListSchema.parse(after.body).items).toHaveLength(
+        transactionListSchema.parse(before.body).items.length,
+      );
+    });
+
+    it('rejects unknown fields such as status or sellerId', async () => {
+      expect((await api.create(seller, { ...validBody, status: 'COMPLETED' })).status).toBe(422);
+      expect((await api.create(seller, { ...validBody, sellerId: buyer.id })).status).toBe(422);
+    });
+
+    it('returns 400 for malformed JSON', async () => {
+      const res = await request(h.app)
+        .post('/api/v1/transactions')
+        .set('Authorization', `Bearer ${seller.token}`)
+        .set('Idempotency-Key', randomUUID())
+        .set('Content-Type', 'application/json')
+        .send('{nope');
+      expect(res.status).toBe(400);
+    });
+  });
+
+  describe('idempotency (Req 3.6)', () => {
+    it('returns the original result for a repeated key and creates one record', async () => {
+      const key = randomUUID();
+      const body = { ...validBody, title: `Idem ${key}` };
+      const first = await api.create(seller, body, key);
+      const second = await api.create(seller, body, key);
+      expect(first.status).toBe(201);
+      expect(second.status).toBe(201);
+      expect(second.headers['idempotent-replay']).toBe('true');
+      expect(second.body).toEqual(first.body);
+      const list = transactionListSchema.parse((await api.list(seller, 'as=SELLER&limit=50')).body);
+      expect(list.items.filter((t) => t.title === body.title)).toHaveLength(1);
+    });
+
+    it('handles two concurrent requests with the same key', async () => {
+      const key = randomUUID();
+      const body = { ...validBody, title: `Parallel ${key}` };
+      const [a, b] = await Promise.all([
+        api.create(seller, body, key),
+        api.create(seller, body, key),
+      ]);
+      const statuses = [a.status, b.status].sort();
+      // One creates; the other either replays it (201) or is told it is in progress (409).
+      expect(statuses[0]).toBe(201);
+      expect([201, 409]).toContain(statuses[1]);
+      const list = transactionListSchema.parse((await api.list(seller, 'as=SELLER&limit=50')).body);
+      expect(list.items.filter((t) => t.title === body.title)).toHaveLength(1);
+    });
+
+    it('returns 409 IDEMPOTENCY_KEY_REUSED when the body differs', async () => {
+      const key = randomUUID();
+      await api.create(seller, validBody, key);
+      const res = await api.create(seller, { ...validBody, title: 'Something else' }, key);
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('IDEMPOTENCY_KEY_REUSED');
+    });
+
+    it('scopes keys per user', async () => {
+      const key = randomUUID();
+      expect((await api.create(seller, validBody, key)).status).toBe(201);
+      expect((await api.create(buyer, validBody, key)).status).toBe(201);
+    });
+
+    it('requires a UUID Idempotency-Key header', async () => {
+      const none = await request(h.app)
+        .post('/api/v1/transactions')
+        .set('Authorization', `Bearer ${seller.token}`)
+        .send(validBody);
+      expect(none.status).toBe(400);
+      expect((await api.create(seller, validBody, 'not-a-uuid')).status).toBe(400);
+    });
+
+    it('releases the key when the request fails, so a corrected retry works', async () => {
+      const key = randomUUID();
+      expect((await api.create(seller, { ...validBody, title: 'x' }, key)).status).toBe(422);
+      expect((await api.create(seller, { ...validBody, title: 'Fixed title' }, key)).status).toBe(
+        201,
+      );
+    });
+
+    it('expires keys after 24 hours and purges them', async () => {
+      const key = randomUUID();
+      await api.create(seller, validBody, key);
+      await h.ageIdempotencyKeys(25);
+      expect(await h.data.purgeIdempotencyKeys(24)).toBeGreaterThan(0);
+      const again = await api.create(seller, validBody, key);
+      expect(again.status).toBe(201);
+      expect(again.headers['idempotent-replay']).toBeUndefined();
+    });
+  });
+
+  describe('share link (Req 4)', () => {
+    it('shows a public summary without emails or internal ids', async () => {
+      const t = await created();
+      const res = await api.share(t.token);
+      expect(res.status).toBe(200);
+      const preview = sharePreviewSchema.parse(res.body);
+      expect(preview).toMatchObject({
+        title: 'Used phone',
+        creatorName: 'Sam Seller',
+        creatorRole: 'SELLER',
+        status: 'PENDING_ACCEPTANCE',
+      });
+      const text = JSON.stringify(res.body);
+      expect(text).not.toContain('@');
+      expect(text).not.toContain(seller.id);
+      expect(text).not.toContain(t.id);
+      expect(text).not.toContain(t.token);
+    });
+
+    it('returns 404 for unknown and malformed tokens', async () => {
+      expect((await api.share('A'.repeat(43))).status).toBe(404);
+      expect((await api.share('short')).status).toBe(404);
+    });
+  });
+
+  describe('accept (Req 5)', () => {
+    it('lets the counterparty accept and binds them to the empty role', async () => {
+      const t = await created();
+      const res = await api.accept(buyer, t.token);
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('ACCEPTED');
+      expect(detail.myRole).toBe('BUYER');
+      expect(detail.buyerName).toBe('Bola Buyer');
+      expect(detail.sellerName).toBe('Sam Seller');
+      expect(detail.acceptedAt).not.toBeNull();
+      expect(detail.shareToken).toBeNull();
+      expect(detail.actionNeeded).toBe('Pay now');
+    });
+
+    it('binds a seller when a buyer created the deal', async () => {
+      const t = await created(buyer, 'BUYER');
+      const detail = transactionDetailSchema.parse((await api.accept(seller, t.token)).body);
+      expect(detail.myRole).toBe('SELLER');
+      expect(detail.sellerName).toBe('Sam Seller');
+      expect(detail.buyerName).toBe('Bola Buyer');
+    });
+
+    it('does not let the creator accept their own transaction', async () => {
+      const t = await created();
+      const res = await api.accept(seller, t.token);
+      expect(res.status).toBe(403);
+      expect(errorCode(res.body)).toBe('FORBIDDEN');
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.status).toBe('PENDING_ACCEPTANCE');
+    });
+
+    it('requires the terms checkbox', async () => {
+      const t = await created();
+      expect((await api.accept(buyer, t.token, { acceptTerms: false })).status).toBe(422);
+      expect((await api.accept(buyer, t.token, {})).status).toBe(422);
+    });
+
+    it('requires authentication', async () => {
+      const t = await created();
+      const res = await request(h.app).post(`/api/v1/share/${t.token}/accept`).send({
+        acceptTerms: true,
+      });
+      expect(res.status).toBe(401);
+    });
+
+    it('gives exactly one winner when two users accept at once (409 for the other)', async () => {
+      const t = await created();
+      const [a, b] = await Promise.all([api.accept(carol, t.token), api.accept(dave, t.token)]);
+      const statuses = [a.status, b.status].sort();
+      expect(statuses).toEqual([200, 409]);
+      const loser = a.status === 409 ? a : b;
+      expect(errorCode(loser.body)).toBe('ALREADY_ACCEPTED');
+      const winner = a.status === 200 ? carol : dave;
+      const other = a.status === 200 ? dave : carol;
+      expect((await api.get(winner, t.id)).status).toBe(200);
+      expect((await api.get(other, t.id)).status).toBe(404);
+    });
+
+    it('rejects a later accept once both parties are bound', async () => {
+      const t = await accepted();
+      const res = await api.accept(carol, t.token);
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('ALREADY_ACCEPTED');
+    });
+
+    it('returns 404 for an unknown share token', async () => {
+      expect((await api.accept(buyer, 'A'.repeat(43))).status).toBe(404);
+    });
+
+    it('does not let a party edit terms after acceptance (no edit endpoint, terms unchanged)', async () => {
+      const t = await accepted();
+      const patch = await request(h.app)
+        .patch(`/api/v1/transactions/${t.id}`)
+        .set('Authorization', `Bearer ${seller.token}`)
+        .send({ title: 'Cheaper', amountKobo: 10_000 });
+      expect(patch.status).toBe(404);
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.title).toBe('Used phone');
+      expect(detail.amountKobo).toBe(500_000);
+    });
+  });
+
+  describe('decline (Req 5.6)', () => {
+    it('is recorded, does not bind the user and leaves the transaction pending', async () => {
+      const t = await created();
+      const res = await api.decline(carol, t.token);
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ status: 'PENDING_ACCEPTANCE' });
+      expect((await api.get(carol, t.id)).status).toBe(404);
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.status).toBe('PENDING_ACCEPTANCE');
+      expect(detail.buyerName).toBeNull();
+      expect(detail.timeline.map((e) => e.action)).toContain('TRANSACTION_DECLINED');
+      // The user can still accept afterwards.
+      expect((await api.accept(carol, t.token)).status).toBe(200);
+    });
+
+    it('does not let the creator decline', async () => {
+      const t = await created();
+      expect((await api.decline(seller, t.token)).status).toBe(403);
+    });
+
+    it('is rejected once the transaction was accepted', async () => {
+      const t = await accepted();
+      expect((await api.decline(carol, t.token)).status).toBe(409);
+    });
+  });
+
+  describe('visibility (Req 2.5)', () => {
+    it('returns 404 for non-parties on detail, cancel, payment and dispatch', async () => {
+      const t = await created();
+      expect((await api.get(carol, t.id)).status).toBe(404);
+      expect((await api.cancel(carol, t.id)).status).toBe(404);
+      expect((await api.pay(carol, t.id, 'SUCCESS')).status).toBe(404);
+      expect((await api.dispatch(carol, t.id)).status).toBe(404);
+    });
+
+    it('returns 404 for ids that are not UUIDs or do not exist', async () => {
+      expect((await api.get(seller, 'not-a-uuid')).status).toBe(404);
+      expect((await api.get(seller, randomUUID())).status).toBe(404);
+    });
+
+    it('only reveals the share token to the creator', async () => {
+      const t = await accepted();
+      expect(transactionDetailSchema.parse((await api.get(seller, t.id)).body).shareToken).toBe(
+        t.token,
+      );
+      expect(
+        transactionDetailSchema.parse((await api.get(buyer, t.id)).body).shareToken,
+      ).toBeNull();
+    });
+
+    it('never exposes the counterparty id, email or other internals', async () => {
+      const t = await accepted();
+      const text = JSON.stringify((await api.get(buyer, t.id)).body);
+      expect(text).not.toContain(seller.id);
+      expect(text).not.toContain('@');
+    });
+  });
+
+  describe('lists (Req 2)', () => {
+    it('separates selling and buying, filters by status and paginates with a cursor', async () => {
+      const lister = await h.addUser('Lena Lister');
+      const mk = async (title: string) => {
+        const res = await api.create(lister, { ...validBody, title });
+        return transactionDetailSchema.parse(res.body);
+      };
+      const t1 = await mk('First item');
+      const t2 = await mk('Second item');
+      const t3 = await mk('Third item');
+      await api.cancel(lister, t1.id);
+      const asBuyer = await mk('Bought');
+      void asBuyer;
+
+      const selling = transactionListSchema.parse((await api.list(lister, 'as=SELLER')).body);
+      expect(selling.items.map((t) => t.title)).toEqual([
+        'Bought',
+        'First item', // cancelling bumps updated_at
+        'Third item',
+        'Second item',
+      ]);
+      expect(selling.nextCursor).toBeNull();
+      expect(
+        transactionListSchema.parse((await api.list(lister, 'as=BUYER')).body).items,
+      ).toHaveLength(0);
+
+      const cancelled = transactionListSchema.parse(
+        (await api.list(lister, 'as=SELLER&status=CANCELLED')).body,
+      );
+      expect(cancelled.items.map((t) => t.id)).toEqual([t1.id]);
+
+      const page1 = transactionListSchema.parse((await api.list(lister, 'as=SELLER&limit=2')).body);
+      expect(page1.items).toHaveLength(2);
+      expect(page1.nextCursor).not.toBeNull();
+      const page2 = transactionListSchema.parse(
+        (await api.list(lister, `as=SELLER&limit=2&cursor=${page1.nextCursor}`)).body,
+      );
+      expect(page2.items).toHaveLength(2);
+      expect(page2.nextCursor).toBeNull();
+      const all = [...page1.items, ...page2.items].map((t) => t.id);
+      expect(new Set(all).size).toBe(4);
+      expect(all).toContain(t2.id);
+      expect(all).toContain(t3.id);
+    });
+
+    it('shows each party only their own transactions and highlights actions', async () => {
+      const t = await accepted();
+      const buying = transactionListSchema.parse((await api.list(buyer, 'as=BUYER&limit=50')).body);
+      const item = buying.items.find((i) => i.id === t.id);
+      expect(item).toMatchObject({
+        myRole: 'BUYER',
+        counterpartyName: 'Sam Seller',
+        actionNeeded: 'Pay now',
+        status: 'ACCEPTED',
+      });
+      const stranger = transactionListSchema.parse(
+        (await api.list(carol, 'as=BUYER&limit=50')).body,
+      );
+      expect(stranger.items.find((i) => i.id === t.id)).toBeUndefined();
+      const asSeller = transactionListSchema.parse(
+        (await api.list(carol, 'as=SELLER&limit=50')).body,
+      );
+      expect(asSeller.items.find((i) => i.id === t.id)).toBeUndefined();
+    });
+
+    it('validates query parameters', async () => {
+      expect((await api.list(seller, 'as=ADMIN')).status).toBe(422);
+      expect((await api.list(seller, 'as=BUYER&status=NOPE')).status).toBe(422);
+      expect((await api.list(seller, 'as=BUYER&limit=500')).status).toBe(422);
+      expect((await api.list(seller, 'as=BUYER&cursor=garbage')).status).toBe(422);
+      expect((await api.list(seller, '')).status).toBe(422);
+    });
+  });
+
+  describe('cancel (Req 5.7)', () => {
+    it('lets the creator cancel while pending', async () => {
+      const t = await created();
+      const detail = transactionDetailSchema.parse((await api.cancel(seller, t.id)).body);
+      expect(detail.status).toBe('CANCELLED');
+      expect(detail.cancelledAt).not.toBeNull();
+      // A cancelled transaction cannot be accepted.
+      expect((await api.accept(buyer, t.token)).status).toBe(409);
+    });
+
+    it('lets either party cancel while ACCEPTED', async () => {
+      const a = await accepted();
+      expect(transactionDetailSchema.parse((await api.cancel(buyer, a.id)).body).status).toBe(
+        'CANCELLED',
+      );
+      const b = await accepted();
+      expect(transactionDetailSchema.parse((await api.cancel(seller, b.id)).body).status).toBe(
+        'CANCELLED',
+      );
+    });
+
+    it('is not available after payment or when already cancelled', async () => {
+      const t = await secured();
+      const res = await api.cancel(buyer, t.id);
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('INVALID_TRANSITION');
+      const c = await created();
+      await api.cancel(seller, c.id);
+      expect((await api.cancel(seller, c.id)).status).toBe(409);
+    });
+  });
+
+  describe('simulated payment (Req 6)', () => {
+    it('lets the buyer secure payment: SIM reference, PAYMENT_SECURED', async () => {
+      const t = await accepted();
+      const res = await api.pay(buyer, t.id, 'SUCCESS');
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('PAYMENT_SECURED');
+      expect(detail.payment).toMatchObject({ status: 'SECURED', amountKobo: 500_000 });
+      expect(detail.payment?.reference).toMatch(/^SIM-[A-Z0-9]{8}$/);
+      expect(detail.paidAt).not.toBeNull();
+      expect(detail.actionNeeded).toBeNull();
+    });
+
+    it('only the buyer can pay: the seller gets 403, strangers 404', async () => {
+      const t = await accepted();
+      const res = await api.pay(seller, t.id, 'SUCCESS');
+      expect(res.status).toBe(403);
+      expect((await api.pay(carol, t.id, 'SUCCESS')).status).toBe(404);
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.status).toBe('ACCEPTED');
+      expect(detail.payment).toBeNull();
+    });
+
+    it('cannot pay before acceptance or after cancellation', async () => {
+      const pending = await created(buyer, 'BUYER');
+      const res = await api.pay(buyer, pending.id, 'SUCCESS');
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('INVALID_TRANSITION');
+      const t = await accepted();
+      await api.cancel(buyer, t.id);
+      expect((await api.pay(buyer, t.id, 'SUCCESS')).status).toBe(409);
+    });
+
+    it('failure records an attempt and keeps the transaction ACCEPTED', async () => {
+      const t = await accepted();
+      const res = await api.pay(buyer, t.id, 'FAILURE');
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('ACCEPTED');
+      expect(detail.payment).toMatchObject({ status: 'FAILED' });
+      expect(detail.failedPaymentAttempts).toBe(1);
+      expect(detail.timeline.map((e) => e.action)).toContain('PAYMENT_ATTEMPT_FAILED');
+      // The buyer can retry and succeed.
+      const retry = transactionDetailSchema.parse((await api.pay(buyer, t.id, 'SUCCESS')).body);
+      expect(retry.status).toBe('PAYMENT_SECURED');
+      expect(retry.payment?.status).toBe('SECURED');
+      expect(retry.failedPaymentAttempts).toBe(1);
+    });
+
+    it('a second successful payment is impossible (409 PAYMENT_ALREADY_SECURED)', async () => {
+      const t = await secured();
+      const res = await api.pay(buyer, t.id, 'SUCCESS');
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('PAYMENT_ALREADY_SECURED');
+      expect((await api.pay(buyer, t.id, 'FAILURE')).status).toBe(409);
+    });
+
+    it('concurrent payments with different keys yield one success and one 409', async () => {
+      const t = await accepted();
+      const [a, b] = await Promise.all([
+        api.pay(buyer, t.id, 'SUCCESS'),
+        api.pay(buyer, t.id, 'SUCCESS'),
+      ]);
+      expect([a.status, b.status].sort()).toEqual([200, 409]);
+      const loser = a.status === 409 ? a : b;
+      expect(errorCode(loser.body)).toBe('PAYMENT_ALREADY_SECURED');
+      const detail = transactionDetailSchema.parse((await api.get(buyer, t.id)).body);
+      expect(detail.timeline.filter((e) => e.action === 'PAYMENT_SECURED')).toHaveLength(1);
+    });
+
+    it('a retry with the same idempotency key replays the first result', async () => {
+      const t = await accepted();
+      const key = randomUUID();
+      const first = await api.pay(buyer, t.id, 'SUCCESS', key);
+      const second = await api.pay(buyer, t.id, 'SUCCESS', key);
+      expect(second.status).toBe(200);
+      expect(second.headers['idempotent-replay']).toBe('true');
+      expect(second.body).toEqual(first.body);
+    });
+
+    it('requires an Idempotency-Key and a valid outcome', async () => {
+      const t = await accepted();
+      const noKey = await request(h.app)
+        .post(`/api/v1/transactions/${t.id}/payment`)
+        .set('Authorization', `Bearer ${buyer.token}`)
+        .send({ outcome: 'SUCCESS' });
+      expect(noKey.status).toBe(400);
+      expect((await api.pay(buyer, t.id, 'MAYBE')).status).toBe(422);
+    });
+  });
+
+  describe('dispatch (Req 7)', () => {
+    it('lets the seller dispatch after payment, recording carrier and tracking', async () => {
+      const t = await secured();
+      const res = await api.dispatch(seller, t.id, {
+        carrier: 'GIG Logistics',
+        trackingRef: 'GIG123',
+      });
+      expect(res.status).toBe(200);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.status).toBe('DISPATCHED');
+      expect(detail.carrier).toBe('GIG Logistics');
+      expect(detail.trackingRef).toBe('GIG123');
+      expect(detail.dispatchedAt).not.toBeNull();
+      expect(detail.timeline.map((e) => e.action)).toEqual([
+        'TRANSACTION_CREATED',
+        'TRANSACTION_ACCEPTED',
+        'PAYMENT_SECURED',
+        'DISPATCHED',
+      ]);
+    });
+
+    it('allows dispatch without carrier details', async () => {
+      const t = await secured();
+      const detail = transactionDetailSchema.parse((await api.dispatch(seller, t.id)).body);
+      expect(detail.carrier).toBeNull();
+      expect(detail.trackingRef).toBeNull();
+    });
+
+    it('is not possible before payment', async () => {
+      const t = await accepted();
+      const res = await api.dispatch(seller, t.id);
+      expect(res.status).toBe(409);
+      expect(errorCode(res.body)).toBe('INVALID_TRANSITION');
+      await api.pay(buyer, t.id, 'FAILURE');
+      expect((await api.dispatch(seller, t.id)).status).toBe(409);
+      const detail = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(detail.status).toBe('ACCEPTED');
+    });
+
+    it('only the seller can dispatch', async () => {
+      const t = await secured();
+      expect((await api.dispatch(buyer, t.id)).status).toBe(403);
+      expect((await api.dispatch(carol, t.id)).status).toBe(404);
+      expect(transactionDetailSchema.parse((await api.get(buyer, t.id)).body).status).toBe(
+        'PAYMENT_SECURED',
+      );
+    });
+
+    it('cannot be repeated and validates carrier and tracking length', async () => {
+      const t = await secured();
+      expect((await api.dispatch(seller, t.id, { carrier: 'x'.repeat(81) })).status).toBe(422);
+      expect((await api.dispatch(seller, t.id, { trackingRef: 'x'.repeat(81) })).status).toBe(422);
+      expect((await api.dispatch(seller, t.id)).status).toBe(200);
+      expect((await api.dispatch(seller, t.id)).status).toBe(409);
+    });
+
+    it('highlights the seller action once payment is secured', async () => {
+      const t = await secured();
+      const list = transactionListSchema.parse((await api.list(seller, 'as=SELLER&limit=50')).body);
+      expect(list.items.find((i) => i.id === t.id)?.actionNeeded).toBe('Mark dispatched');
+    });
+  });
+
+  describe('timeline (party view)', () => {
+    it('lists audit events without actor ids or metadata', async () => {
+      const t = await secured();
+      const res = await api.get(seller, t.id);
+      const detail = transactionDetailSchema.parse(res.body);
+      expect(detail.timeline.map((e) => e.action)).toEqual([
+        'TRANSACTION_CREATED',
+        'TRANSACTION_ACCEPTED',
+        'PAYMENT_SECURED',
+      ]);
+      expect(detail.timeline[1]).toMatchObject({
+        fromStatus: 'PENDING_ACCEPTANCE',
+        toStatus: 'ACCEPTED',
+        actorPartyRole: 'BUYER',
+      });
+      const text = JSON.stringify(res.body.timeline);
+      expect(text).not.toContain(buyer.id);
+      expect(text).not.toContain('metadata');
+    });
+  });
+
+  describe('state machine agrees with the workflow (design 4.4)', () => {
+    type Kind = 'creator' | 'counterparty' | 'outsider';
+    const STATUSES: TxnStatus[] = [
+      'PENDING_ACCEPTANCE',
+      'ACCEPTED',
+      'PAYMENT_SECURED',
+      'DISPATCHED',
+      'CANCELLED',
+    ];
+    const ACTIONS: TxnAction[] = [
+      'ACCEPT',
+      'DECLINE',
+      'CANCEL',
+      'PAY_SUCCESS',
+      'PAY_FAILURE',
+      'DISPATCH',
+    ];
+    const KINDS: Kind[] = ['creator', 'counterparty', 'outsider'];
+
+    /** Seller-created deal, moved to the wanted status. Counterparty is the buyer. */
+    async function reach(status: TxnStatus) {
+      const t = await created();
+      if (status === 'CANCELLED') await api.cancel(seller, t.id);
+      if (status !== 'PENDING_ACCEPTANCE' && status !== 'CANCELLED')
+        await api.accept(buyer, t.token);
+      if (status === 'PAYMENT_SECURED' || status === 'DISPATCHED')
+        await api.pay(buyer, t.id, 'SUCCESS');
+      if (status === 'DISPATCHED') await api.dispatch(seller, t.id);
+      return t;
+    }
+
+    function actorFor(kind: Kind, status: TxnStatus): { user: TestUser; actor: Actor } {
+      const bound = status !== 'PENDING_ACCEPTANCE' && status !== 'CANCELLED';
+      if (kind === 'creator') return { user: seller, actor: { role: 'SELLER', isCreator: true } };
+      if (kind === 'counterparty') {
+        return { user: buyer, actor: { role: bound ? 'BUYER' : null, isCreator: false } };
+      }
+      return { user: carol, actor: { role: null, isCreator: false } };
+    }
+
+    const cases = STATUSES.flatMap((status) =>
+      ACTIONS.flatMap((action) => KINDS.map((kind) => [status, action, kind] as const)),
+    );
+
+    it.each(cases)('%s + %s as %s', async (status, action, kind) => {
+      const t = await reach(status);
+      const { user, actor } = actorFor(kind, status);
+      const expected = transition(status, action, actor);
+
+      let res;
+      switch (action) {
+        case 'ACCEPT':
+          res = await api.accept(user, t.token);
+          break;
+        case 'DECLINE':
+          res = await api.decline(user, t.token);
+          break;
+        case 'CANCEL':
+          res = await api.cancel(user, t.id);
+          break;
+        case 'PAY_SUCCESS':
+          res = await api.pay(user, t.id, 'SUCCESS');
+          break;
+        case 'PAY_FAILURE':
+          res = await api.pay(user, t.id, 'FAILURE');
+          break;
+        case 'DISPATCH':
+          res = await api.dispatch(user, t.id);
+          break;
+      }
+
+      expect(res.status < 300).toBe(expected.ok);
+      const after = transactionDetailSchema.parse((await api.get(seller, t.id)).body);
+      expect(after.status).toBe(expected.next);
+    });
+  });
+
+  describe('share link rate limit (Req 4.5)', () => {
+    it('returns 429 after the configured number of requests', async () => {
+      const limited = await factory({ windowMs: 60_000, limit: 3 });
+      try {
+        const token = 'B'.repeat(43);
+        const codes: number[] = [];
+        for (let i = 0; i < 5; i += 1) {
+          codes.push((await request(limited.app).get(`/api/v1/share/${token}`)).status);
+        }
+        expect(codes).toEqual([404, 404, 404, 429, 429]);
+      } finally {
+        await limited.close();
+      }
+    });
+  });
+});

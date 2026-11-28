@@ -2,11 +2,15 @@ import { Router } from 'express';
 import type { Env } from '../config/env.js';
 import type { DataLayer } from '../data/dataLayer.js';
 import { healthRouter } from './health.js';
+import type { RateLimitConfig } from '../middleware/rateLimit.js';
 import { meRouter } from './me.js';
+import { shareRouter } from './share.js';
+import { transactionsRouter } from './transactions.js';
 
 export interface RouterDeps {
   env: Env;
   data: DataLayer;
+  shareRateLimit?: RateLimitConfig | undefined;
 }
 
 export function apiRouter(deps: RouterDeps): Router {
@@ -20,5 +24,7 @@ export function apiRouter(deps: RouterDeps): Router {
 
   router.use(healthRouter());
   router.use(meRouter(deps));
+  router.use(transactionsRouter(deps));
+  router.use(shareRouter({ ...deps, rateLimit: deps.shareRateLimit }));
   return router;
 }

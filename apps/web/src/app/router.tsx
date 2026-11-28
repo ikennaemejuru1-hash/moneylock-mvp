@@ -11,7 +11,10 @@ import { DashboardPage } from '../pages/DashboardPage';
 import { HomePage } from '../pages/HomePage';
 import { SignInPage } from '../pages/SignInPage';
 import { SignUpPage } from '../pages/SignUpPage';
+import { NewTransactionPage } from '../pages/NewTransactionPage';
 import { NotFoundPage } from '../pages/NotFoundPage';
+import { SharePage } from '../pages/SharePage';
+import { TransactionPage } from '../pages/TransactionPage';
 
 export const routes: RouteObject[] = [
   {
@@ -23,8 +26,15 @@ export const routes: RouteObject[] = [
       { path: 'sign-in', element: <SignInPage /> },
       {
         element: <RequireAuth />,
-        children: [{ path: 'dashboard', element: <DashboardPage /> }],
+        children: [
+          { path: 'dashboard', element: <DashboardPage /> },
+          { path: 'app/buying', element: <DashboardPage /> },
+          { path: 'app/selling', element: <DashboardPage /> },
+          { path: 'app/transactions/new', element: <NewTransactionPage /> },
+          { path: 'app/transactions/:id', element: <TransactionPage /> },
+        ],
       },
+      { path: 't/:token', element: <SharePage /> },
       { path: '*', element: <NotFoundPage /> },
     ],
   },

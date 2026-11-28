@@ -1,0 +1,111 @@
+import { describe, expect, it } from 'vitest';
+import {
+  PARTY_ROLES,
+  TERMINAL_STATUSES,
+  TXN_ACTIONS,
+  TXN_STATUSES,
+  allowedActions,
+  nextActionFor,
+  stepsCompleted,
+  transition,
+  type Actor,
+  type PartyRole,
+  type TxnAction,
+  type TxnStatus,
+} from './stateMachine.js';
+
+const ACTORS: Actor[] = [
+  { role: null, isCreator: false },
+  { role: null, isCreator: true },
+  ...PARTY_ROLES.flatMap((role) => [
+    { role, isCreator: true },
+    { role, isCreator: false },
+  ]),
+];
+
+/** The complete list of allowed (status, action, actor) combinations. Everything else is denied. */
+function expected(status: TxnStatus, action: TxnAction, a: Actor): TxnStatus | null {
+  if (status === 'PENDING_ACCEPTANCE') {
+    if ((action === 'ACCEPT' || action === 'DECLINE') && !a.isCreator && a.role === null) {
+      return action === 'ACCEPT' ? 'ACCEPTED' : status;
+    }
+    if (action === 'CANCEL' && a.isCreator) return 'CANCELLED';
+  }
+  if (status === 'ACCEPTED') {
+    if (action === 'CANCEL' && a.role !== null) return 'CANCELLED';
+    if (action === 'PAY_SUCCESS' && a.role === 'BUYER') return 'PAYMENT_SECURED';
+    if (action === 'PAY_FAILURE' && a.role === 'BUYER') return 'ACCEPTED';
+  }
+  if (status === 'PAYMENT_SECURED' && action === 'DISPATCH' && a.role === 'SELLER') {
+    return 'DISPATCHED';
+  }
+  return null;
+}
+
+describe('transition (exhaustive)', () => {
+  for (const status of TXN_STATUSES) {
+    for (const action of TXN_ACTIONS) {
+      for (const actor of ACTORS) {
+        const name = `${status} + ${action} as ${JSON.stringify(actor)}`;
+        it(name, () => {
+          const want = expected(status, action, actor);
+          const got = transition(status, action, actor);
+          expect(got.ok).toBe(want !== null);
+          expect(got.next).toBe(want ?? status);
+        });
+      }
+    }
+  }
+
+  it('terminal statuses allow no actions for anyone', () => {
+    for (const status of TERMINAL_STATUSES) {
+      for (const actor of ACTORS) expect(allowedActions(status, actor)).toEqual([]);
+    }
+  });
+
+  it('there is no path to DISPATCHED before payment', () => {
+    for (const status of TXN_STATUSES.filter((s) => s !== 'PAYMENT_SECURED')) {
+      for (const actor of ACTORS) expect(transition(status, 'DISPATCH', actor).ok).toBe(false);
+    }
+  });
+
+  it('a failed payment never leaves ACCEPTED', () => {
+    expect(transition('ACCEPTED', 'PAY_FAILURE', { role: 'BUYER', isCreator: false }).next).toBe(
+      'ACCEPTED',
+    );
+  });
+});
+
+describe('nextActionFor', () => {
+  it('highlights payment for the buyer and dispatch for the seller only', () => {
+    const roles: PartyRole[] = ['BUYER', 'SELLER'];
+    for (const status of TXN_STATUSES) {
+      for (const role of roles) {
+        const action = nextActionFor(status, role);
+        if (status === 'ACCEPTED' && role === 'BUYER') expect(action?.label).toBe('Pay now');
+        else if (status === 'PAYMENT_SECURED' && role === 'SELLER') {
+          expect(action?.label).toBe('Mark dispatched');
+        } else expect(action).toBeNull();
+      }
+    }
+  });
+});
+
+describe('stepsCompleted', () => {
+  it('is within 0..6 and never decreases along the happy path', () => {
+    const path: TxnStatus[] = [
+      'PENDING_ACCEPTANCE',
+      'ACCEPTED',
+      'PAYMENT_SECURED',
+      'DISPATCHED',
+      'DELIVERED',
+      'COMPLETED',
+    ];
+    const values = path.map(stepsCompleted);
+    expect(values).toEqual([...values].sort((a, b) => a - b));
+    for (const s of TXN_STATUSES) {
+      expect(stepsCompleted(s)).toBeGreaterThanOrEqual(0);
+      expect(stepsCompleted(s)).toBeLessThanOrEqual(6);
+    }
+  });
+});

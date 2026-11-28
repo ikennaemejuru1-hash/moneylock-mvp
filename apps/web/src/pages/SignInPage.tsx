@@ -3,15 +3,9 @@ import { useState, type FormEvent } from 'react';
 import { Link, Navigate, useLocation } from 'react-router';
 import { useAuth } from '../auth/authContext';
 import { AuthFailure, GENERIC_SIGN_IN_ERROR } from '../auth/authService';
+import { returnPath } from '../auth/returnPath';
 import { Button } from '../components/ui/Button';
 import { TextField } from '../components/ui/TextField';
-
-function returnPath(state: unknown): string {
-  const from = (state as { from?: unknown } | null)?.from;
-  return typeof from === 'string' && from.startsWith('/') && !from.startsWith('//')
-    ? from
-    : '/dashboard';
-}
 
 export function SignInPage() {
   const { service, session } = useAuth();
@@ -83,7 +77,7 @@ export function SignInPage() {
       </form>
       <p className="mt-6 text-sm text-ink-500">
         New to MoneyLock?{' '}
-        <Link to="/sign-up" className="font-semibold text-brand-700">
+        <Link to="/sign-up" state={location.state} className="font-semibold text-brand-700">
           Create an account
         </Link>
       </p>
